@@ -27,11 +27,23 @@ final class CountlySessionReplayLifecycleTests: CountlySessionReplayTestCase {
         let config = TestUtils.createBaseConfig()
         config.requiresConsent = false
         config.consents = [CLYConsent.sessionReplay]
+        config.sdkBehaviorSettings = serverAnswer(["rec": true])
         Countly.sharedInstance().start(with: config)
         CountlySessionReplay.sharedInstance().enable(with: nil)
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         let stream = CountlyConnectionManager.sharedInstance().recordingStreamID
         XCTAssertNotNil(stream, "enabled after the halt, it records")
+    }
+
+    func test_halt_theNextStartRecordsInAStreamOfItsOwn() {
+        startRecording([:])
+        let stream = CountlyConnectionManager.sharedInstance().recordingStreamID
+        XCTAssertNotNil(stream)
+        Countly.sharedInstance().halt(true)
+
+        startRecording([:])
+        XCTAssertNotNil(CountlyConnectionManager.sharedInstance().recordingStreamID)
+        XCTAssertNotEqual(CountlyConnectionManager.sharedInstance().recordingStreamID, stream)
     }
 
     func test_seal_countsTheNextKeyframeForTheNextChunk() throws {

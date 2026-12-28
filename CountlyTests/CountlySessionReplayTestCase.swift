@@ -11,6 +11,49 @@ import XCTest
 @testable import Countly
 
 #if os(iOS)
+extension CountlySessionReplayRecorder {
+
+    /// The node of a view in the last read scene, or of its nearest ancestor that is in it. 0 when none is.
+    func nodeID(for view: UIView?) -> Int {
+        let ids = value(forKey: "ids") as? NSMapTable<AnyObject, NSNumber>
+        let scene = value(forKey: "lastScene") as? NSDictionary
+        var current = view
+        while let candidate = current {
+            if let nodeID = ids?.object(forKey: candidate), scene?[nodeID] != nil {
+                return nodeID.intValue
+            }
+            current = candidate.superview
+        }
+        return 0
+    }
+}
+
+/// A finger a test moves, as an app can not make a touch itself.
+final class Finger: UITouch {
+    var place = CGPoint.zero
+    var now = UITouch.Phase.began
+    var time = ProcessInfo.processInfo.systemUptime
+    weak var target: UIView?
+    weak var shownIn: UIWindow?
+    override var phase: UITouch.Phase { now }
+    override var timestamp: TimeInterval { time }
+    override var view: UIView? { target }
+    override var window: UIWindow? { shownIn }
+    override func location(in view: UIView?) -> CGPoint { place }
+}
+
+/// The touch event of one finger.
+final class FingerEvent: UIEvent {
+    let finger: Finger
+    init(_ finger: Finger) { self.finger = finger }
+    override var type: UIEvent.EventType { .touches }
+    override var allTouches: Set<UITouch>? { [finger] }
+}
+
+/// A window named as the ones the system shows its keyboard in.
+@objc(UIRemoteKeyboardTestWindow)
+final class KeyboardWindow: UIWindow {}
+
 /// What the Session Replay tests share: the nodes of a frame the recorder read, and the SDK started with Session
 /// Replay on.
 class CountlySessionReplayTestCase: CountlyBaseTestCase {
@@ -18,18 +61,30 @@ class CountlySessionReplayTestCase: CountlyBaseTestCase {
     /// A recorder and the frame it read.
     typealias ReadScreen = (recorder: CountlySessionReplayRecorder, frame: [Any])
 
-    /// Starts the SDK with session replay on, its consent given and the given behavior settings. When consent is
-    /// required, no other consent is given.
+    /// Starts the SDK with session replay on, its consent given and recording turned on by the behavior settings, which
+    /// have the given ones too. When consent is required, no other consent is given.
     @discardableResult
     func startRecording(_ behaviorSettings: [String: Any], requiresConsent: Bool = false) -> CountlyConfig {
+        let turnedOn: [String: Any] = ["rec": true]
+        return start(with: turnedOn.merging(behaviorSettings) { _, given in given }, requiresConsent: requiresConsent)
+    }
+
+    /// Starts the SDK with session replay on, its consent given and no behavior settings but the given ones.
+    @discardableResult
+    func start(with behaviorSettings: [String: Any], requiresConsent: Bool = false) -> CountlyConfig {
         let config = TestUtils.createBaseConfig()
         config.requiresConsent = requiresConsent
         config.consents = [CLYConsent.sessionReplay]
+        config.sdkBehaviorSettings = serverAnswer(behaviorSettings)
         CountlySessionReplay.sharedInstance().enable(with: nil)
-        let settings = (try? JSONSerialization.data(withJSONObject: ["v": 1, "t": 1, "c": behaviorSettings])) ?? Data()
-        config.sdkBehaviorSettings = String(decoding: settings, as: UTF8.self)
         Countly.sharedInstance().start(with: config)
         return config
+    }
+
+    /// Behavior settings as the text the server answers with.
+    func serverAnswer(_ behaviorSettings: [String: Any]) -> String {
+        let answer: [String: Any] = ["v": 1, "t": 1, "c": behaviorSettings]
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: answer)) ?? Data(), as: UTF8.self)
     }
 
     /// Applies behavior settings as a fetched answer does.
@@ -65,6 +120,11 @@ class CountlySessionReplayTestCase: CountlyBaseTestCase {
         }
     }
 
+    /// The middle of a view, in its window.
+    func middle(of view: UIView) -> CGPoint {
+        view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    }
+
     /// The place and the size of a node.
     func box(_ node: [Any]?) -> [Int]? {
         node?[3...6].compactMap { $0 as? Int }
@@ -96,7 +156,7 @@ class CountlySessionReplayTestCase: CountlyBaseTestCase {
     /// The light box a text SwiftUI drew is recorded as.
     let textSkeleton = "rgba(128, 128, 128, 0.22)"
 
-    /// The tap events in the event queue.
+    /// The click events in the event queue.
     func actionEvents() -> [CountlyEvent] {
         return (TestUtils.getCurrentEQ() ?? []).filter { $0.key == "[CLY]_action" }
     }
@@ -134,7 +194,8 @@ class CountlySessionReplayTestCase: CountlyBaseTestCase {
         return try XCTUnwrap(uploader.value(forKey: "directory") as? URL)
     }
 
-    /// Starts the SDK as an app does, with every request answered by a stub that reports it to the given handler.
+    /// Starts the SDK as an app does, with consent required, the given ones given and every request answered by a stub
+    /// that reports it to the given handler.
     func startWithStubbedServer(consents: [CLYConsent], salt: String? = nil,
                                 onRequest: @escaping (URLRequest) -> Void) {
         MockURLProtocol.requestHandler = { request in
@@ -144,7 +205,7 @@ class CountlySessionReplayTestCase: CountlyBaseTestCase {
             return (Data("{\"result\":\"Success\"}".utf8), response, nil)
         }
         let config = TestUtils.createBaseConfig()
-        config.requiresConsent = false
+        config.requiresConsent = true
         config.consents = consents
         if let salt = salt {
             config.secretSalt = salt

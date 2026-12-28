@@ -6,9 +6,13 @@
 
 #import <Foundation/Foundation.h>
 
+@class UIEvent;
+@class UIView;
+
 NS_ASSUME_NONNULL_BEGIN
 
 extern NSString* const kCountlyReservedEventRecordingStart;
+extern NSString* const kCountlyReservedEventRecordingClick;
 
 /// What the SDK tells the Session Replay package once the app has added the package and turned it on. The package is a
 /// separate library, so the SDK never names its classes and calls it only through this protocol.
@@ -23,14 +27,35 @@ extern NSString* const kCountlyReservedEventRecordingStart;
 /// The session replay consent was given or withdrawn.
 - (void)consentChanged:(BOOL)given;
 
-/// The user goes on with another device ID, and the server merges the one they had into it. Can be called on any thread.
+/// The user goes on with another device ID, and the server merges the one they had into it. Called before
+/// @c deviceIDChangedWithoutMerge:. Can be called on any thread.
 - (void)deviceIDMerged:(NSString *)oldDeviceID into:(NSString *)newDeviceID;
 
-/// An event or a view was recorded. Can be called on any thread.
+/// The device ID changed, also when the offline (temporary ID) mode ends: to another user without a merge, or to another
+/// device ID of the same user. Can be called on any thread.
+- (void)deviceIDChangedWithoutMerge:(BOOL)withoutMerge;
+
+/// An event was recorded, by the app or by the SDK itself, such as a view or a rage click ("[CLY]_action"). Can be called
+/// on any thread.
 - (void)eventRecorded:(NSString *)key segmentation:(nullable NSDictionary *)segmentation;
 
 /// The app recorded an error. Can be called on any thread.
 - (void)errorRecorded:(BOOL)isFatal;
+
+#if (TARGET_OS_IOS)
+/// The app gets touches, which it handles after this call. The event is not to be changed or kept. Called on the main
+/// thread.
+/// @return YES when the SDK should find the tap these touches can be, for @c tapReceived:segmentation:timestamp: and for rage
+/// clicks, also in an app that did not turn those on
+- (BOOL)touchesReceived:(UIEvent *)event;
+
+/// The user tapped a view, with touches that @c touchesReceived: asked for from the first to the last. The app handles the
+/// tap after this call. Called on the main thread.
+/// @param element The control or the cell the tapped view is part of, or the tapped view itself. nil when it is gone already
+/// @param segmentation The tap as a click event tells it: "x", "y", "width", "height", "view" and "sel"
+/// @param timestamp When it happened, in seconds since 1970
+- (void)tapReceived:(nullable UIView *)element segmentation:(NSDictionary *)segmentation timestamp:(NSTimeInterval)timestamp;
+#endif
 
 /// The SDK halts: the package forgets this run, and deletes the chunks waiting to be sent when the storage is cleared.
 - (void)resetInstance:(BOOL)clearStorage;
@@ -40,7 +65,8 @@ extern NSString* const kCountlyReservedEventRecordingStart;
 /// The Session Replay package the app turned on, nil while it has not. Can be called on any thread.
 FOUNDATION_EXPORT id<CountlySessionReplayHooks> _Nullable CountlySessionReplayHooksCurrent(void);
 
-/// Lets the SDK reach the Session Replay package. The package calls it when the app turns it on.
-FOUNDATION_EXPORT void CountlySessionReplayHooksRegister(id<CountlySessionReplayHooks> hooks);
+/// Lets the SDK reach the Session Replay package. The package calls it when the app turns it on, and with nil when the SDK
+/// halts.
+FOUNDATION_EXPORT void CountlySessionReplayHooksRegister(id<CountlySessionReplayHooks> _Nullable hooks);
 
 NS_ASSUME_NONNULL_END

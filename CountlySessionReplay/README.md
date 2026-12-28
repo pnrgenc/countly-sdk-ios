@@ -11,9 +11,10 @@ same without it.
 
 - iOS 15 or newer. The library builds for the other platforms of the SDK and does nothing there.
 - The Countly iOS SDK of the same release, which comes in as a dependency.
-- The `CLYConsentSessionReplay` consent. Recording starts only after it is given, also when consents are not required.
-- The `CLYConsentClicks` consent too, for the taps a Behaviour study records. Like the other consents, it is given
-  when consents are not required.
+- A Countly server whose SDK behavior settings turn recording on. Until then nothing is recorded.
+- The `CLYConsentSessionReplay` consent, when the app requires consent.
+- The `CLYConsentClicks` consent too, for the rage clicks, which the SDK records while the screen is, also without
+  `enableRageClickTracking`.
 
 ## Installation
 
@@ -38,7 +39,7 @@ With CocoaPods the classes are part of the `Countly` module, so Swift code impor
 
 ## Usage
 
-Turn it on once, before or after the SDK starts, and ask for its consent with the others:
+Turn it on once, before or after the SDK starts. When the app requires consent, ask for its consent with the others:
 
 ```swift
 import Countly
@@ -89,7 +90,7 @@ for a cell that is used again for other content, set or take it back each time t
 For content that is not one view, lay a `CountlySessionReplayMarkerView` over it: it masks, or with
 `mode = .block` blocks, the part of the screen it covers, takes no touches and is hidden from accessibility.
 
-A touch that starts on something masked or blocked is not recorded, nor is the tap. Where a finger goes on a keypad can
+A touch that starts on something masked or blocked is not recorded. Where a finger goes on a keypad can
 tell what is entered, so mask or block a keypad of your own as a whole, also when text masking is on. What is masked keeps
 the look it was first recorded with, so a key does not tell that it is pressed; its texts and its place still change.
 
@@ -133,6 +134,9 @@ let recordingID = CountlySessionReplay.sharedInstance().sendRecording(withReason
 - Masking happens on the device. Text hidden by `enableTextMasking`, `maskView:` or the server's strict masking never
   leaves it.
 - Touches on the keyboard are never recorded.
+- Taps outside of what is hidden are sent while a Behaviour study that collects interactions or a triggered recording
+  records: the place, the name of the tapped view and the words on it as the recording shows them. Taps in a window above
+  the normal level are not sent, and one on a SwiftUI screen has words only on a text given with `countlyText`.
 - Web views, maps, video and views drawn by other UI toolkits are recorded as boxes.
 
 ## Releases

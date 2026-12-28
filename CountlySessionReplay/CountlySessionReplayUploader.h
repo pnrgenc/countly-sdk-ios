@@ -20,7 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Queues one chunk.
 /// @param chunk the gzip compressed chunk
-/// @param deviceID the device ID of the user who was recorded, nil while it is temporary; the chunk is sent under it
+/// @param deviceID the device ID of the user who was recorded, nil or empty while it is temporary; the chunk is sent under it
 /// @param meta the fields of the recording, the same for each of its chunks
 - (void)addChunk:(NSData *)chunk deviceID:(nullable NSString *)deviceID recordingID:(NSString *)recordingID stream:(NSString *)stream sequence:(NSInteger)sequence isFinal:(BOOL)isFinal chunkStart:(long long)chunkStart chunkEnd:(long long)chunkEnd meta:(NSDictionary *)meta;
 
@@ -34,9 +34,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// The server merges a user into another one: the chunks waiting under the first device ID are sent under the second,
 /// also chunks recorded before the merge that are queued after it.
 - (void)mergeDeviceID:(NSString *)oldDeviceID into:(NSString *)newDeviceID;
-
-/// Deletes every chunk waiting to be sent, also from disk, and cancels the one being sent. Takes chunks again at once.
-- (void)removeWaitingChunks;
 
 /// Stops sending and takes no more chunks. With @c removeChunks the waiting chunks are deleted, also from disk; without
 /// it they stay on disk for the uploader of the next start.
