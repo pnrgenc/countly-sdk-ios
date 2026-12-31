@@ -20,15 +20,20 @@ final class CountlySessionReplayTests: CountlySessionReplayTestCase {
         return CountlySessionReplayInternal.event(withKey: key, segmentation: segmentation, matchesRule: rule)
     }
 
-    /// How long the uploader waits before sending a chunk again after the answer.
-    private func retryDelay(_ status: Int, _ reply: [String: Any]?) -> TimeInterval {
-        return CountlySessionReplayUploader.retryDelay(forStatus: status, reply: reply)
+    /// Fails unless the statuses mean the same for the chunk that was sent, each with the JSON of the answer.
+    private func assertOutcome(_ expected: CLYSROutcome, _ statuses: [Int], _ reply: Any?, line: UInt = #line) {
+        for status in statuses {
+            let outcome = CountlySessionReplayUploader.outcome(ofStatus: status, reply: reply)
+            XCTAssertEqual(outcome, expected, "\(status) with \(reply ?? "nothing")", line: line)
+        }
     }
 
     func test_settings_defaultsWithoutBehaviorSettings() {
-        let settings = CountlySessionReplayInternal.resolvedSettings(nil, maskAllText: false, now: 1000)
+        let settings = CountlySessionReplayInternal.resolvedSettings(nil, options: nil, now: 1000)
+        let withoutRecording = CountlySessionReplayInternal.resolvedSettings([:], options: nil, now: 1000)
 
-        XCTAssertEqual(settings[kCountlySRSettingEnabled] as? Bool, true)
+        XCTAssertEqual(settings[kCountlySRSettingEnabled] as? Bool, false, "off until something turns it on")
+        XCTAssertEqual(withoutRecording[kCountlySRSettingEnabled] as? Bool, false)
         XCTAssertEqual(settings[kCountlySRSettingSampleRate] as? Double, 1)
         XCTAssertEqual(settings[kCountlySRSettingWindow] as? Int, 40)
         XCTAssertEqual(settings[kCountlySRSettingAfter] as? Int, 10)
@@ -38,18 +43,19 @@ final class CountlySessionReplayTests: CountlySessionReplayTestCase {
         XCTAssertEqual(settings[kCountlySRSettingCrashFatal] as? Bool, true)
         XCTAssertEqual(settings[kCountlySRSettingCrashNonfatal] as? Bool, true)
         XCTAssertEqual(settings[kCountlySRSettingMaskAllText] as? Bool, false)
+        XCTAssertEqual(settings[kCountlySRSettingMaskSensitiveText] as? Bool, true)
         XCTAssertNil(settings[kCountlySRSettingStudy])
     }
 
     func test_settings_behaviorSettingsOverrideDefaults() {
         let behaviorSettings: [String: Any] = [
-            "rec": false, "rec_sr": 0.25, "rec_w": 60, "rec_a": 5, "rec_md": 120, "rec_mb": 500000, "rec_pd": 3,
+            "rec": true, "rec_sr": 0.25, "rec_w": 60, "rec_a": 5, "rec_md": 120, "rec_mb": 500000, "rec_pd": 3,
             "rec_tcf": false, "rec_tcn": false, "rec_te": ["checkout_failed"], "rec_tv": ["Checkout"],
             "rec_mask": "strict"
         ]
-        let settings = CountlySessionReplayInternal.resolvedSettings(behaviorSettings, maskAllText: false, now: 1000)
+        let settings = CountlySessionReplayInternal.resolvedSettings(behaviorSettings, options: nil, now: 1000)
 
-        XCTAssertEqual(settings[kCountlySRSettingEnabled] as? Bool, false)
+        XCTAssertEqual(settings[kCountlySRSettingEnabled] as? Bool, true)
         XCTAssertEqual(settings[kCountlySRSettingSampleRate] as? Double, 0.25)
         XCTAssertEqual(settings[kCountlySRSettingWindow] as? Int, 60)
         XCTAssertEqual(settings[kCountlySRSettingAfter] as? Int, 5)
@@ -63,32 +69,55 @@ final class CountlySessionReplayTests: CountlySessionReplayTestCase {
         XCTAssertEqual(settings[kCountlySRSettingMaskAllText] as? Bool, true)
     }
 
-    func test_settings_maskLevelsOtherThanStrictKeepTheDeveloperChoice() {
-        let inputs = CountlySessionReplayInternal.resolvedSettings(["rec_mask": "inputs"], maskAllText: false, now: 1)
-        XCTAssertEqual(inputs[kCountlySRSettingMaskAllText] as? Bool, false)
-        let none = CountlySessionReplayInternal.resolvedSettings(["rec_mask": "none"], maskAllText: true, now: 1)
-        XCTAssertEqual(none[kCountlySRSettingMaskAllText] as? Bool, true)
+    /// A masking level this version does not know masks every text, and a missing one or what is no level hides what is
+    /// sensitive.
+    func test_settings_aMaskLevelThisVersionDoesNotKnowMasksEveryText() {
+        let hides = { (level: Any?) -> CLYSRHides in
+            let server: [String: Any]? = level.map { ["rec_mask": $0] }
+            let settings = CountlySessionReplayInternal.resolvedSettings(server, options: nil, now: 1)
+            return CountlySessionReplayInternal.hidesEverywhere(of: settings)
+        }
+        for level in ["strict", "a level to come", "", "none"] {
+            XCTAssertEqual(hides(level), .text, level)
+        }
+        for level in [nil, 5, true, NSNull()] as [Any?] {
+            XCTAssertEqual(hides(level), .sensitive, "\(level ?? "no settings")")
+        }
+        XCTAssertEqual(hides("inputs"), .nothing)
+        XCTAssertEqual(hides("sensitive"), .sensitive)
+        XCTAssertEqual(hides("partial"), .part)
     }
 
-    func test_settings_aMaskLevelThisVersionDoesNotKnowMasksEveryText() {
-        let level = ["rec_mask": "a level to come"]
-        let later = CountlySessionReplayInternal.resolvedSettings(level, maskAllText: false, now: 1)
-        XCTAssertEqual(later[kCountlySRSettingMaskAllText] as? Bool, true)
-        let wrongType = CountlySessionReplayInternal.resolvedSettings(["rec_mask": 5], maskAllText: false, now: 1)
-        XCTAssertEqual(wrongType[kCountlySRSettingMaskAllText] as? Bool, false, "a value of the wrong type is ignored")
+    /// What is hidden is told in the words of the server, also for a level this version does not know.
+    func test_settings_tellWhatTheyHide_inTheWordsOfTheServer() {
+        let told = { (server: [String: Any]) -> NSDictionary in
+            let settings = CountlySessionReplayInternal.resolvedSettings(server, options: nil, now: 1)
+            let values = CountlySessionReplayInternal.toldSettings(settings, at: 0)["values"] as? [String: Any] ?? [:]
+            return values.filter { ["rec_mask", "rec_part", "rec_scr"].contains($0.key) } as NSDictionary
+        }
+        for level in ["inputs", "sensitive", "strict", "a level to come"] {
+            let hidden: [String: Any] = [
+                "rec_mask": level.contains(" ") ? "strict" : level, "rec_part": "start", "rec_scr": [Any]()
+            ]
+            XCTAssertEqual(told(["rec_mask": level]), hidden as NSDictionary)
+        }
+        let rules = [["v": "Account*", "m": "text"], ["v": "Card", "m": "all"], ["v": "Pin", "m": "a level to come"]]
+        let toldRules = [["v": "Account*", "m": "text"], ["v": "Card", "m": "all"], ["v": "Pin", "m": "all"]]
+        let hidden: [String: Any] = ["rec_mask": "partial", "rec_part": "end", "rec_scr": toldRules]
+        XCTAssertEqual(told(["rec_mask": "partial", "rec_part": "end", "rec_scr": rules]), hidden as NSDictionary)
     }
 
     func test_settings_studyIsUsedOnlyUntilItEnds() {
         let study: [String: Any] = ["id": "study1", "until": 5000, "md": 600, "idle": 300, "ia": true, "av": false]
 
-        let running = CountlySessionReplayInternal.resolvedSettings(["rec_st": study], maskAllText: false, now: 4999)
+        let running = CountlySessionReplayInternal.resolvedSettings(["rec_st": study], options: nil, now: 4999)
         XCTAssertEqual((running[kCountlySRSettingStudy] as? [String: Any])?["id"] as? String, "study1")
 
-        let ended = CountlySessionReplayInternal.resolvedSettings(["rec_st": study], maskAllText: false, now: 5000)
+        let ended = CountlySessionReplayInternal.resolvedSettings(["rec_st": study], options: nil, now: 5000)
         XCTAssertNil(ended[kCountlySRSettingStudy])
 
         let withoutID = CountlySessionReplayInternal.resolvedSettings(
-            ["rec_st": ["until": 5000]], maskAllText: false, now: 1)
+            ["rec_st": ["until": 5000]], options: nil, now: 1)
         XCTAssertNil(withoutID[kCountlySRSettingStudy])
     }
 
@@ -141,18 +170,33 @@ final class CountlySessionReplayTests: CountlySessionReplayTestCase {
         XCTAssertNotEqual(identifier, CountlySessionReplayInternal.randomID(withPrefix: "r"))
     }
 
-    func test_retryDelay_forEveryAnswerOfTheServer() {
-        XCTAssertEqual(retryDelay(200, ["ok": true]), 0)
-        XCTAssertEqual(retryDelay(200, ["ok": true, "duplicate": true]), 0)
-        XCTAssertEqual(retryDelay(0, nil), 30, "no answer at all")
-        XCTAssertEqual(retryDelay(409, ["retry_after": 60]), 60)
-        XCTAssertEqual(retryDelay(429, ["retry_after": 3600]), 3600)
-        XCTAssertEqual(retryDelay(429, ["retry_after": 99999]), 3600, "never longer than an hour")
-        XCTAssertEqual(retryDelay(503, nil), 60)
-        XCTAssertEqual(retryDelay(409, ["error": "Recording id belongs to another device"]), -1)
-        XCTAssertEqual(retryDelay(403, nil), -1)
-        XCTAssertEqual(retryDelay(413, nil), -1)
-        XCTAssertEqual(retryDelay(400, nil), -1)
+    /// Only a status that says it went well with a JSON object with a "result" ends the wait of a chunk, and only 409
+    /// and 429 put off its recording.
+    func test_outcome_forEveryAnswer() {
+        let ofTheServer: [String: Any] = ["result": "text"]
+        assertOutcome(.delivered, [200, 201], ofTheServer)
+        for reply in [["error": "text"], ["ok": true], ["text"], nil] as [Any?] {
+            assertOutcome(.noAnswer, [0, 200, 204], reply)
+        }
+        for reply in [ofTheServer, ["error": "text"], ["text"], nil] as [Any?] {
+            assertOutcome(.putOff, [409, 429], reply)
+            assertOutcome(.noAnswer, [302, 400, 401, 403, 404, 413, 500, 502, 503, 504], reply)
+        }
+    }
+
+    /// A recording waits as long as the server asks for, a minute when it does not say, at least twice as long as the
+    /// last time, and never more than an hour.
+    func test_putOffTime_isAskedForByTheServerAndGrows() {
+        let time = CountlySessionReplayUploader.putOffTime(forReply:lastTime:)
+        let twoMinutes: [String: Any] = ["result": "text", "retry_after": 120]
+        XCTAssertEqual(time(twoMinutes, 0), 120)
+        XCTAssertEqual(time(twoMinutes, 50), 120)
+        XCTAssertEqual(time(twoMinutes, 120), 240)
+        XCTAssertEqual(time(twoMinutes, 1920), 3600)
+        XCTAssertEqual(time(["retry_after": 99999], 0), 3600)
+        for reply in [nil, ["text"], [String: Any](), ["retry_after": 0], ["retry_after": "soon"]] as [Any?] {
+            XCTAssertEqual(time(reply, 0), 60, "\(reply ?? "nothing")")
+        }
     }
 }
 #endif

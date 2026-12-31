@@ -10,8 +10,6 @@
 #import "CountlySessionReplaySensitiveTexts.h"
 #import "CountlySessionReplayUploader.h"
 
-NSString* const kCountlyReservedEventAction = @"[CLY]_action";
-
 NSString* const kCountlySRSettingEnabled = @"enabled";
 NSString* const kCountlySRSettingSampleRate = @"sampleRate";
 NSString* const kCountlySRSettingWindow = @"window";
@@ -49,18 +47,18 @@ static const NSTimeInterval kCountlySRKeyframeInterval = 8.0;
 static const NSTimeInterval kCountlySRTurnTime = 0.6;
 // a screen can be drawn this much before or after the app names it, in milliseconds
 static const long long kCountlySRScreenChangeMs = 1000;
-static const NSUInteger kCountlySRMaxHiddenScreens = 50;
+const NSUInteger kCountlySRMaxHiddenScreens = 50;
 static const long long kCountlySRPointerIntervalMs = 50;
 // a study recording that reached its maximum duration starts again when the user was active this recently
 static const long long kCountlySRRecentActivityMs = 60000;
 // the longest trigger key the server accepts in a recording's meta
 static const NSUInteger kCountlySRMaxTriggerKeyLength = 256;
-static const NSUInteger kCountlySRMaxLabelLength = 64;
-static const NSUInteger kCountlySRMaxSelectorLength = 128;
-static const CGFloat kCountlySRTapSlop = 10.0;
-static const NSUInteger kCountlySRRageTapCount = 3;
-static const long long kCountlySRRageWindowMs = 1000;
-static const CGFloat kCountlySRRageDistance = 30.0;
+// and the longest list of names in its settings, with names up to the same length
+static const NSUInteger kCountlySRMostToldNames = 50;
+static const NSUInteger kCountlySRMostClicksInChunk = 50;
+/// Marks a click that only the recorder found, by @c kCountlySRClickSourceKey. The server keeps it out of the heatmaps.
+static NSString* const kCountlySRClickSource = @"session-replay";
+static NSString* const kCountlySRClickSourceKey = @"source";
 
 typedef NS_ENUM(NSInteger, CLYSRPointerKind)
 {
@@ -87,24 +85,19 @@ static NSString* CountlySRToday(void)
     return [formatter stringFromDate:NSDate.date];
 }
 
-@interface UIWindow (CountlySessionReplay)
-- (void)Countly_sendEvent:(UIEvent *)event;
-@end
-
-@interface CountlySessionReplayInternal ()
-- (void)handleTouchEvent:(UIEvent *)event inWindow:(UIWindow *)window;
-@end
-
 @implementation CountlySessionReplayInternal
 {
     BOOL _isEnabledByDeveloper;
-    BOOL _maskAllTextByDeveloper;
     BOOL _isStopped;
     BOOL _isCapturing;
     BOOL _isBufferWanted;
     BOOL _isEnding;
     BOOL _studyEndedIdle;
+    // what the app gave when it enabled Session Replay: its options, by the keys of the server, and what is wrong with them
+    NSDictionary *_options;
+    NSArray<NSString *> *_optionWarnings;
     NSDictionary *_settings;
+    // the server takes all that names one stream for one user's, so each user has their own
     NSString *_stream;
     CountlySessionReplayRecorder *_recorder;
     CountlySessionReplayUploader *_uploader;
@@ -138,18 +131,16 @@ static NSString* CountlySRToday(void)
     BOOL _isStudyOver;
     // the rules the frames read so far follow
     NSArray<NSDictionary *> *_hiddenScreensUsed;
-    // what waits a moment before it is sent, in case it shows a screen that turns out to be hidden: its chunks and how to send them
+    // what waits a moment before it is sent or recorded, in case it shows a screen that turns out to be hidden: its chunks and how to send them
     NSMutableArray<NSMutableDictionary *> *_waiting;
     long long _lastActivity;
+    // a rage click that began before this is another user's, or can have words that are hidden by now
+    long long _clicksSince;
     long long _lastPointerMove;
-    // the one finger that is followed, and where it went down
+    // the one finger that is followed
     __weak UITouch *_trackedTouch;
     // the finger that went down on something hidden
     __weak UITouch *_hiddenTouch;
-    __weak UIView *_trackedTouchView;
-    CGPoint _trackedTouchStart;
-    NSMutableArray<NSDictionary *> *_recentTaps;
-    BOOL _rageReported;
     NSUInteger _generation;
     // while the start of recording waits for the screen to be drawn
     CFRunLoopObserverRef _drawObserver;
@@ -176,7 +167,6 @@ static NSString* CountlySRToday(void)
         _packQueue = dispatch_queue_create("ly.count.sessionreplay.pack", DISPATCH_QUEUE_SERIAL);
         _buffer = NSMutableArray.new;
         _triggeredRecordings = NSMutableArray.new;
-        _recentTaps = NSMutableArray.new;
         _waiting = NSMutableArray.new;
         _screenNames = [NSMapTable weakToStrongObjectsMapTable];
         _stream = [CountlySessionReplayInternal randomIDWithPrefix:@"s"];
@@ -343,7 +333,7 @@ static NSString* CountlySRToday(void)
     return YES;
 }
 
-/// The screens the server names as ones to hide more of. What is no rule is left out, and something to hide this version
+/// The screens the settings name as ones to hide more of. What is no rule is left out, and something to hide this version
 /// does not know counts as all.
 + (NSArray<NSDictionary *> *)hiddenScreensOf:(id)value
 {
@@ -399,10 +389,10 @@ static NSString* CountlySRToday(void)
     return YES;
 }
 
-+ (NSDictionary *)resolvedSettings:(NSDictionary *)behaviorSettings maskAllText:(BOOL)maskAllText now:(long long)now
++ (NSDictionary *)resolvedSettings:(NSDictionary *)behaviorSettings options:(NSDictionary *)options now:(long long)now
 {
-    NSMutableDictionary* settings = @{
-        kCountlySRSettingEnabled: @YES,
+    NSMutableDictionary* settings = options ? [self resolvedSettings:options options:nil now:now].mutableCopy : @{
+        kCountlySRSettingEnabled: @NO,
         kCountlySRSettingSampleRate: @1,
         kCountlySRSettingWindow: @40,
         kCountlySRSettingAfter: @10,
@@ -413,11 +403,11 @@ static NSString* CountlySRToday(void)
         kCountlySRSettingCrashNonfatal: @YES,
         kCountlySRSettingEvents: @[],
         kCountlySRSettingViews: @[],
-        kCountlySRSettingMaskAllText: @(maskAllText),
-        kCountlySRSettingMaskSensitiveText: @([behaviorSettings[@"rec_mask"] isEqual:@"sensitive"]),
-        kCountlySRSettingMaskTextPart: @([behaviorSettings[@"rec_mask"] isEqual:@"partial"]),
-        kCountlySRSettingShowsEnd: @([behaviorSettings[@"rec_part"] isEqual:@"end"]),
-        kCountlySRSettingHiddenScreens: [self hiddenScreensOf:behaviorSettings[@"rec_scr"]],
+        kCountlySRSettingMaskAllText: @NO,
+        kCountlySRSettingMaskSensitiveText: @YES,
+        kCountlySRSettingMaskTextPart: @NO,
+        kCountlySRSettingShowsEnd: @NO,
+        kCountlySRSettingHiddenScreens: @[],
     }.mutableCopy;
 
     NSDictionary<NSString *, NSString *>* numbers = @{
@@ -443,10 +433,21 @@ static NSString* CountlySRToday(void)
     if ([behaviorSettings[@"rec_tv"] isKindOfClass:NSArray.class])
         settings[kCountlySRSettingViews] = behaviorSettings[@"rec_tv"];
 
-    // a masking level this version does not know may ask to mask every text, as "strict" does
-    NSString* maskLevel = behaviorSettings[@"rec_mask"];
-    if ([maskLevel isKindOfClass:NSString.class] && ![@[@"inputs", @"none", @"sensitive", @"partial"] containsObject:maskLevel])
-        settings[kCountlySRSettingMaskAllText] = @YES;
+    NSString* level = behaviorSettings[@"rec_mask"];
+    if ([level isKindOfClass:NSString.class])
+    {
+        // a level this version does not know may ask to hide every text, as "strict" does
+        settings[kCountlySRSettingMaskAllText] = @(![@[@"inputs", @"sensitive", @"partial"] containsObject:level]);
+        settings[kCountlySRSettingMaskSensitiveText] = @([level isEqualToString:@"sensitive"]);
+        settings[kCountlySRSettingMaskTextPart] = @([level isEqualToString:@"partial"]);
+    }
+
+    NSString* part = behaviorSettings[@"rec_part"];
+    if ([part isEqual:@"start"] || [part isEqual:@"end"])
+        settings[kCountlySRSettingShowsEnd] = @([part isEqual:@"end"]);
+
+    if ([behaviorSettings[@"rec_scr"] isKindOfClass:NSArray.class])
+        settings[kCountlySRSettingHiddenScreens] = [self hiddenScreensOf:behaviorSettings[@"rec_scr"]];
 
     NSDictionary* study = behaviorSettings[@"rec_st"];
     if ([study isKindOfClass:NSDictionary.class] && [study[@"id"] isKindOfClass:NSString.class] && [study[@"until"] isKindOfClass:NSNumber.class] && [study[@"until"] longLongValue] > now)
@@ -459,7 +460,9 @@ static NSString* CountlySRToday(void)
 
 - (void)enableWithConfig:(CountlySessionReplayConfig *)config
 {
-    BOOL maskAllText = config.getEnableTextMasking;
+    // read before the call returns, as what is set on the object later has no effect
+    NSDictionary* options = config.getOptions;
+    NSArray<NSString *>* warnings = config.getWarnings;
     CountlyRunOnMainThread(^
     {
         [self resetIfPending];
@@ -470,9 +473,10 @@ static NSString* CountlySRToday(void)
         }
 
         self->_isEnabledByDeveloper = YES;
-        self->_maskAllTextByDeveloper = maskAllText;
+        self->_options = options;
+        self->_optionWarnings = warnings;
         self->_isStopped = NO;
-        CLY_LOG_D(@"%s session replay is enabled, maskAllText: [%@]", __FUNCTION__, maskAllText ? @"YES" : @"NO");
+        CLY_LOG_D(@"%s session replay is enabled", __FUNCTION__);
         CountlySessionReplayHooksRegister(self);
 
         // the SDK started before: prepare now what its start would have prepared
@@ -500,6 +504,10 @@ static NSString* CountlySRToday(void)
 {
     if (_uploader)
         return;
+
+    // the SDK does not log yet when an app sets its options
+    for (NSString* warning in _optionWarnings)
+        CLY_LOG_W(@"%s session replay config, %@", __FUNCTION__, warning);
 
     NSURL* directory = [[CountlyPersistency.sharedInstance storageDirectoryURL] URLByAppendingPathComponent:@"CountlySessionReplay" isDirectory:YES];
     _uploader = [CountlySessionReplayUploader.alloc initWithDirectory:directory];
@@ -543,14 +551,18 @@ static NSString* CountlySRToday(void)
 
     [self stopCapture];
     _isEnabledByDeveloper = NO;
-    _maskAllTextByDeveloper = NO;
+    _options = nil;
+    _optionWarnings = nil;
     _isStopped = NO;
     _studyEndedIdle = NO;
     _settings = nil;
     _followedPrivacy = nil;
     _lastRecordingID = nil;
+    _stream = [CountlySessionReplayInternal randomIDWithPrefix:@"s"];
     [_uploader stopRemovingChunks:clearStorage];
     _uploader = nil;
+    if (CountlySessionReplayHooksCurrent() == self)
+        CountlySessionReplayHooksRegister(nil);
 }
 
 - (void)start
@@ -577,33 +589,53 @@ static NSString* CountlySRToday(void)
 {
     CountlyRunOnMainThread(^
     {
-        if (given)
+        if (!given)
         {
-            [self applyCaptureState];
-            return;
+            // nothing more is recorded, and what was recorded with the consent is still sent
+            [self closeOpenRecordings];
+            [self stopCapture];
         }
 
-        // nothing recorded before the consent was withdrawn is sent: neither what is kept in memory nor the chunks
-        // waiting to be sent, also the ones still being packed, which reach the uploader first
-        [self stopCapture];
-        CountlySessionReplayUploader* uploader = self->_uploader;
-        dispatch_async(self->_packQueue, ^
-        {
-            [uploader removeWaitingChunks];
-        });
+        [self applyCaptureState];
     });
 }
 
 - (void)deviceIDMerged:(NSString *)oldDeviceID into:(NSString *)newDeviceID
 {
+    NSUInteger newDeviceIDType = CountlyDeviceInfo.sharedInstance.deviceIDTypeValue;
     CountlyRunOnMainThread(^
     {
-        // through the pack queue, as the removal of the waiting chunks goes, so the two keep their order
+        // through the pack queue, as the chunks go, so that they keep their order
         CountlySessionReplayUploader* uploader = self->_uploader;
         dispatch_async(self->_packQueue, ^
         {
-            [uploader mergeDeviceID:oldDeviceID into:newDeviceID];
+            [uploader mergeDeviceID:oldDeviceID into:newDeviceID type:newDeviceIDType];
         });
+    });
+}
+
+- (void)deviceIDChangedWithoutMerge:(BOOL)withoutMerge
+{
+    NSString* deviceID = CountlyDeviceInfo.sharedInstance.isDeviceIDTemporary ? nil : CountlyDeviceInfo.sharedInstance.deviceID;
+    CountlyRunOnMainThread(^
+    {
+        if (withoutMerge)
+        {
+            // what is open belongs to the user before: it is sent for them, and nothing else is kept
+            [self closeOpenRecordings];
+            [self stopCapture];
+            self->_studyEndedIdle = NO;
+            self->_stream = [CountlySessionReplayInternal randomIDWithPrefix:@"s"];
+        }
+
+        if (deviceID)
+        {
+            // through the pack queue, as a merge, so that what was recorded before goes first
+            CountlySessionReplayUploader* uploader = self->_uploader;
+            dispatch_async(self->_packQueue, ^{ [uploader useDeviceID:deviceID]; });
+        }
+
+        [self applyCaptureState];
     });
 }
 
@@ -665,6 +697,56 @@ static NSString* CountlySRToday(void)
     }
 
     return [settings[kCountlySRSettingMaskTextPart] boolValue];
+}
+
+/// A name as a recording can tell it to the server. Half of an emoji has no form in JSON, and would lose the recording.
++ (NSString *)toldName:(NSString *)name
+{
+    return [CountlySessionReplayRecorder text:name.cly_withoutHalfCharacters cutTo:kCountlySRMaxTriggerKeyLength];
+}
+
+/// The names in a list of triggers, without the conditions one can have, as far as the server takes them.
++ (NSArray<NSString *> *)namesOfTriggers:(NSArray *)triggers
+{
+    NSMutableArray<NSString *>* names = NSMutableArray.new;
+    for (id trigger in triggers)
+    {
+        id name = [trigger isKindOfClass:NSDictionary.class] ? ((NSDictionary *)trigger)[@"key"] : trigger;
+        if ([name isKindOfClass:NSString.class] && names.count < kCountlySRMostToldNames)
+            [names addObject:[self toldName:name]];
+    }
+
+    return names;
+}
+
+/// All settings, by the keys and with the values they have on the server, where a share is in percent. They are sent with a
+/// recording: the server shows what it was made with, and names no screen and no element by a text it hides.
+/// @param at when the server gave the settings in use, in milliseconds, 0 when it gave none
++ (NSDictionary *)toldSettings:(NSDictionary *)settings at:(long long)at
+{
+    NSArray<NSString *>* levelsOfScreens = @[@"", @"sensitive", @"partial", @"text", @"all"];
+    NSMutableArray<NSDictionary *>* screens = NSMutableArray.new;
+    for (NSDictionary* rule in settings[kCountlySRSettingHiddenScreens])
+        [screens addObject:@{@"v": [self toldName:rule[@"v"]], @"m": levelsOfScreens[[rule[@"m"] unsignedIntegerValue]]}];
+
+    NSArray<NSString *>* levels = @[@"inputs", @"sensitive", @"partial", @"strict"];
+    NSDictionary* values = @{
+        @"rec": settings[kCountlySRSettingEnabled],
+        @"rec_mask": levels[(NSUInteger)[self hidesEverywhereOf:settings]],
+        @"rec_part": [settings[kCountlySRSettingShowsEnd] boolValue] ? @"end" : @"start",
+        @"rec_scr": screens,
+        @"rec_sr": @(round([settings[kCountlySRSettingSampleRate] doubleValue] * 10000) / 100),
+        @"rec_w": settings[kCountlySRSettingWindow],
+        @"rec_a": settings[kCountlySRSettingAfter],
+        @"rec_md": settings[kCountlySRSettingMaxDuration],
+        @"rec_mb": settings[kCountlySRSettingMaxBytes],
+        @"rec_pd": settings[kCountlySRSettingMaxPerDay],
+        @"rec_tcf": settings[kCountlySRSettingCrashFatal],
+        @"rec_tcn": settings[kCountlySRSettingCrashNonfatal],
+        @"rec_te": [self namesOfTriggers:settings[kCountlySRSettingEvents]],
+        @"rec_tv": [self namesOfTriggers:settings[kCountlySRSettingViews]],
+    };
+    return at > 0 ? @{@"at": @(at), @"values": values} : @{@"values": values};
 }
 
 /// What is hidden of the texts of the screen shown now.
@@ -791,10 +873,12 @@ static NSString* CountlySRToday(void)
 
     CLY_LOG_D(@"%s the screen is one the project hides, hides: [%ld]", __FUNCTION__, (long)_recorder.hides);
     long long since = now - kCountlySRScreenChangeMs;
+    _clicksSince = now;
     [self hideChunksIn:_buffer since:since];
     for (NSDictionary* recording in [_triggeredRecordings arrayByAddingObjectsFromArray:_waiting])
         [self hideChunksIn:recording[@"chunks"] since:since];
 
+    [self dropClicks:_currentChunk[@"clicks"] since:since];
     NSPredicate* isBefore = [NSPredicate predicateWithBlock:^BOOL(NSArray* entry, NSDictionary* bindings) { return [entry[0] longLongValue] <= since; }];
     [(NSMutableArray *)_currentChunk[@"frames"] filterUsingPredicate:isBefore];
     [(NSMutableArray *)_currentChunk[@"pointer"] filterUsingPredicate:isBefore];
@@ -814,6 +898,7 @@ static NSString* CountlySRToday(void)
         if ([chunk[@"t1"] longLongValue] <= since)
             continue;
 
+        [self dropClicks:chunk[@"clicks"] since:since];
         NSMutableDictionary* shorter = chunk.mutableCopy;
         NSArray* frames = [chunk[@"data"][@"frames"] filteredArrayUsingPredicate:isBefore];
         if (frames.count)
@@ -834,7 +919,18 @@ static NSString* CountlySRToday(void)
     }
 }
 
-/// Sends chunks: at once, or after a moment while the project hides screens, so that what turns out to show one can still be dropped.
+/// Drops the clicks kept since a time, also the ones that wait to be recorded.
+- (void)dropClicks:(NSArray<NSMutableDictionary *> *)clicks since:(long long)since
+{
+    for (NSMutableDictionary* click in clicks)
+    {
+        if ([click[@"keptAt"] longLongValue] > since)
+            click[@"isDone"] = @YES;
+    }
+}
+
+/// Sends chunks, or records clicks: at once, or after a moment while the project hides screens, so that what turns out to show one can
+/// still be dropped.
 - (void)sendSoon:(NSArray<NSDictionary *> *)chunks with:(void (^)(NSArray<NSDictionary *> *chunks))send
 {
     if (_isEnding || ![_settings[kCountlySRSettingHiddenScreens] count])
@@ -921,7 +1017,7 @@ static NSString* CountlySRToday(void)
     if (!_isEnabledByDeveloper || !CountlyCommon.sharedInstance.hasStarted)
         return;
 
-    _settings = [CountlySessionReplayInternal resolvedSettings:CountlyServerConfig.sharedInstance.sessionReplaySettings maskAllText:_maskAllTextByDeveloper now:CountlySRNow()];
+    _settings = [CountlySessionReplayInternal resolvedSettings:CountlyServerConfig.sharedInstance.sessionReplaySettings options:_options now:CountlySRNow()];
     _maxPerDay = [_settings[kCountlySRSettingMaxPerDay] integerValue];
 
     NSString* deviceID = CountlyDeviceInfo.sharedInstance.deviceID;
@@ -930,6 +1026,7 @@ static NSString* CountlySRToday(void)
     if (!isAllowed)
     {
         [self stopCapture];
+        [self followPrivacy];
         return;
     }
 
@@ -1014,7 +1111,7 @@ static NSString* CountlySRToday(void)
     _isScreenDrawn = NO;
 }
 
-/// Starts reading the screen: a new recorder, the stream on requests, the touch hook, the first chunk and the timers.
+/// Starts reading the screen: a new recorder, the stream on requests, the touches, the first chunk and the timers.
 - (void)startCapture
 {
     CLY_LOG_D(@"%s recording the screen starts, bufferWanted: [%@], study: [%@]", __FUNCTION__, _isBufferWanted ? @"YES" : @"NO", _settings[kCountlySRSettingStudy] ? @"YES" : @"NO");
@@ -1029,9 +1126,10 @@ static NSString* CountlySRToday(void)
     _recorder.hides = _hidesAtStart;
     _hidesLessSince = 0;
     _lastActivity = CountlySRNow();
+    _clicksSince = _lastActivity;
     _lastLocation = nil;
     CountlyConnectionManager.sharedInstance.recordingStreamID = _stream;
-    [self swizzleTouchEvents];
+    [CountlyRageClickTracker.sharedInstance startFollowingTouches];
 
     [self beginChunk];
     [self addOverlayEntry:@[@(CountlySRNow()), @1] toTrack:@"visibility"];
@@ -1050,9 +1148,15 @@ static NSString* CountlySRToday(void)
 
     [_waiting removeAllObjects];
     [_buffer removeAllObjects];
+    NSDictionary* told = [CountlySessionReplayInternal toldSettings:_settings at:CountlyServerConfig.sharedInstance.timestamp];
+    _studyRecording[@"settings"] = told;
     for (NSMutableDictionary* recording in _triggeredRecordings)
+    {
         [(NSMutableArray *)recording[@"chunks"] removeAllObjects];
+        recording[@"settings"] = told;
+    }
 
+    _clicksSince = CountlySRNow();
     [self beginChunk];
 }
 
@@ -1075,7 +1179,6 @@ static NSString* CountlySRToday(void)
     [_buffer removeAllObjects];
     [_triggeredRecordings removeAllObjects];
     [_waiting removeAllObjects];
-    [_recentTaps removeAllObjects];
     CountlyConnectionManager.sharedInstance.recordingStreamID = nil;
 }
 
@@ -1170,6 +1273,7 @@ static NSString* CountlySRToday(void)
 {
     long long now = CountlySRNow();
     _currentChunk = @{
+        @"stream": _stream,
         @"t0": @(now),
         @"screen": [self screen],
         @"frames": NSMutableArray.new,
@@ -1177,7 +1281,15 @@ static NSString* CountlySRToday(void)
         @"viewport": NSMutableArray.new,
         @"visibility": NSMutableArray.new,
         @"location": NSMutableArray.new,
+        @"clicks": NSMutableArray.new,
     }.mutableCopy;
+
+    // whose screen it shows, as another user can go on before it is packed and sent
+    if (!CountlyDeviceInfo.sharedInstance.isDeviceIDTemporary)
+    {
+        _currentChunk[@"deviceID"] = CountlyDeviceInfo.sharedInstance.deviceID;
+        _currentChunk[@"deviceIDType"] = @(CountlyDeviceInfo.sharedInstance.deviceIDTypeValue);
+    }
 
     _lastScreenSize = [CountlySessionReplayRecorder screenSize];
     // a chunk says where it starts, as a turn of the screen between two chunks is in neither
@@ -1266,6 +1378,9 @@ static NSString* CountlySRToday(void)
     long long start = [finished[@"t0"] longLongValue];
     long long end = MAX(sealedAt, [frames.lastObject[0] longLongValue]);
     NSDictionary* chunk = @{
+        @"stream": finished[@"stream"],
+        @"deviceID": finished[@"deviceID"] ?: @"",
+        @"deviceIDType": finished[@"deviceIDType"] ?: @0,
         @"t0": @(start),
         @"t1": @(end),
         @"screen": finished[@"screen"],
@@ -1276,6 +1391,7 @@ static NSString* CountlySRToday(void)
             @"visibility": finished[@"visibility"],
             @"location": finished[@"location"],
         },
+        @"clicks": finished[@"clicks"],
         @"data": data,
     };
 
@@ -1379,6 +1495,7 @@ static NSString* CountlySRToday(void)
         @"kind": kCountlySRKindStudy,
         @"study": study[@"id"],
         @"studyAnswer": study,
+        @"settings": [CountlySessionReplayInternal toldSettings:_settings at:CountlyServerConfig.sharedInstance.timestamp],
         @"t0": _currentChunk[@"t0"] ?: @(CountlySRNow()),
         @"seq": @0,
     }.mutableCopy;
@@ -1462,6 +1579,7 @@ static NSString* CountlySRToday(void)
         @"rid": recordingID ?: [CountlySessionReplayInternal randomIDWithPrefix:@"r"],
         @"kind": kCountlySRKindTriggered,
         @"trigger": trigger,
+        @"settings": [CountlySessionReplayInternal toldSettings:_settings at:CountlyServerConfig.sharedInstance.timestamp],
         @"t0": _buffer.firstObject[@"t0"] ?: @(now),
         @"chunks": _buffer.mutableCopy,
     }.mutableCopy;
@@ -1470,6 +1588,8 @@ static NSString* CountlySRToday(void)
     _lastRecordingID = recording[@"rid"];
     CLY_LOG_D(@"%s a recording was triggered, trigger: [%@], recording: [%@], keptChunkCount: [%lu]", __FUNCTION__, type, _lastRecordingID, (unsigned long)_buffer.count);
     [self recordStartOfRecording:recording];
+    for (NSDictionary* chunk in recording[@"chunks"])
+        [self recordClicks:chunk[@"clicks"]];
 
     NSTimeInterval after = MIN([_settings[kCountlySRSettingAfter] doubleValue], [_settings[kCountlySRSettingMaxDuration] doubleValue]);
     NSUInteger generation = _generation;
@@ -1533,8 +1653,8 @@ static NSString* CountlySRToday(void)
     });
 }
 
-/// What every chunk of a recording is sent with: its ID, the stream, the user who was recorded, the uploader and the
-/// recording's meta, which can still be changed. Read here because they change on the main thread. Main thread only.
+/// What every chunk of a recording is sent with: its ID, the uploader and the recording's meta, which can still be
+/// changed. Read here because they change on the main thread. Main thread only.
 - (NSDictionary *)uploadOfRecording:(NSDictionary *)recording
 {
     NSMutableDictionary* meta = @{
@@ -1544,6 +1664,7 @@ static NSString* CountlySRToday(void)
         @"sdk": @{@"name": CountlyCommon.sharedInstance.SDKName ?: kCountlySDKName, @"version": CountlyCommon.sharedInstance.SDKVersion ?: kCountlySDKVersion},
         @"platform": kCountlySRPlatform,
         @"screen": [self screen],
+        @"settings": recording[@"settings"],
         @"t0": recording[@"t0"],
     }.mutableCopy;
 
@@ -1563,15 +1684,12 @@ static NSString* CountlySRToday(void)
     if (recording[@"trigger"])
         meta[@"trigger"] = recording[@"trigger"];
 
-    NSMutableDictionary* upload = @{@"rid": recording[@"rid"], @"stream": _stream, @"meta": meta}.mutableCopy;
+    NSMutableDictionary* upload = @{@"rid": recording[@"rid"], @"meta": meta}.mutableCopy;
     if (_uploader)
         upload[@"uploader"] = _uploader;
 
     if (_capturedAppKey && _followedPrivacy)
         upload[@"owner"] = @{@"app_key": _capturedAppKey, @"privacy": _followedPrivacy};
-
-    if (!CountlyDeviceInfo.sharedInstance.isDeviceIDTemporary && CountlyDeviceInfo.sharedInstance.deviceID)
-        upload[@"deviceID"] = CountlyDeviceInfo.sharedInstance.deviceID;
 
     return upload;
 }
@@ -1582,7 +1700,7 @@ static NSString* CountlySRToday(void)
     NSDictionary* envelope = @{
         @"v": @1,
         @"rid": upload[@"rid"],
-        @"stream": upload[@"stream"],
+        @"stream": chunk[@"stream"],
         @"seq": @(sequence),
         @"format": kCountlySRFormat,
         @"recorder": upload[@"meta"][@"recorder"],
@@ -1610,14 +1728,16 @@ static NSString* CountlySRToday(void)
         meta = ownMeta;
     }
 
-    [upload[@"uploader"] addChunk:packed deviceID:upload[@"deviceID"] recordingID:upload[@"rid"] stream:upload[@"stream"] sequence:sequence isFinal:isFinal chunkStart:[chunk[@"t0"] longLongValue] chunkEnd:[chunk[@"t1"] longLongValue] meta:meta owner:upload[@"owner"]];
+    [upload[@"uploader"] addChunk:packed deviceID:chunk[@"deviceID"] deviceIDType:[chunk[@"deviceIDType"] unsignedIntegerValue] recordingID:upload[@"rid"] stream:chunk[@"stream"] sequence:sequence isFinal:isFinal chunkStart:[chunk[@"t0"] longLongValue] chunkEnd:[chunk[@"t1"] longLongValue] meta:meta owner:upload[@"owner"]];
 }
 
 #pragma mark - Triggers
 
 - (void)eventRecorded:(NSString *)key segmentation:(NSDictionary *)segmentation
 {
-    if (!_isEnabledByDeveloper || [key isEqualToString:kCountlyReservedEventRecordingStart] || [key isEqualToString:kCountlyReservedEventAction])
+    // what the recorder records itself starts no recording
+    BOOL isOwnClick = [key isEqualToString:kCountlyReservedEventAction] && [segmentation[kCountlySRClickSourceKey] isEqual:kCountlySRClickSource];
+    if (!_isEnabledByDeveloper || isOwnClick || [key isEqualToString:kCountlyReservedEventRecordingStart])
         return;
 
     dispatch_async(dispatch_get_main_queue(), ^
@@ -1676,82 +1796,67 @@ static NSString* CountlySRToday(void)
 
 #pragma mark - Touches
 
-/// Swaps UIWindow's @c sendEvent: for one that also shows touches to session replay, once per process.
-- (void)swizzleTouchEvents
+- (BOOL)touchesReceived:(UIEvent *)event
 {
-    static BOOL alreadySwizzled;
-    if (alreadySwizzled)
-        return;
-
-    alreadySwizzled = YES;
-
-    Method O_method = class_getInstanceMethod(UIWindow.class, @selector(sendEvent:));
-    Method C_method = class_getInstanceMethod(UIWindow.class, @selector(Countly_sendEvent:));
-    method_exchangeImplementations(O_method, C_method);
-
-    CLY_LOG_D(@"%s UIWindow event method swizzled for session replay", __FUNCTION__);
+    @try
+    {
+        return [self followTouches:event.allTouches];
+    }
+    @catch (NSException* exception)
+    {
+        CLY_LOG_W(@"%s a touch could not be read, exception: [%@]", __FUNCTION__, exception.name);
+        return NO;
+    }
 }
 
-/// Follows the first finger of a touch event for the pointer track and records taps; a touch also restarts a study recording that ended idle. Main thread only.
-- (void)handleTouchEvent:(UIEvent *)event inWindow:(UIWindow *)window
+/// Follows the first finger for the pointer track; a touch also restarts a study recording that ended idle. Returns
+/// whether the SDK should look for a tap and for rage clicks with the touches, as what the user does is recorded. Main thread only.
+- (BOOL)followTouches:(NSSet<UITouch *> *)touches
 {
-    if (event.type != UIEventTypeTouches)
-        return;
-
-    long long now = CountlySRNow();
-    if (!_isCapturing)
-    {
-        // a study recording that ended while the user was idle starts again with the next touch
-        if (_studyEndedIdle)
-        {
-            _studyEndedIdle = NO;
-            [self applyCaptureState];
-        }
-
-        return;
-    }
-
-    _lastActivity = now;
     if (_studyEndedIdle)
     {
+        // a study recording that ended while the user was idle starts again with the next touch
         _studyEndedIdle = NO;
         [self applyCaptureState];
     }
 
+    if (!_isCapturing)
+        return NO;
+
+    long long now = CountlySRNow();
+    _lastActivity = now;
     [self followHiddenScreens];
     if (_recorder.hides == CLYSRHidesAll)
     {
         // where a finger goes can tell what the screen shows
         _trackedTouch = nil;
-        return;
+        return NO;
     }
 
-    if (_hiddenTouch && [event.allTouches containsObject:_hiddenTouch])
-        _recorder.hiddenTouchAt = now;
-
-    for (UITouch* touch in event.allTouches)
+    for (UITouch* touch in touches)
     {
         if (touch.phase == UITouchPhaseBegan && !_trackedTouch)
         {
             // where a finger goes on something hidden, such as a keypad, can tell what is entered
-            if ([CountlySessionReplayRecorder hidesTouchAt:[touch locationInView:window] onView:touch.view inWindow:window])
+            UIWindow* window = touch.window;
+            if (!window || [CountlySessionReplayRecorder hidesTouchAt:[touch locationInView:window] onView:touch.view inWindow:window])
             {
                 _hiddenTouch = touch;
-                _recorder.hiddenTouchAt = now;
                 continue;
             }
 
+            if (touch == _hiddenTouch)
+                _hiddenTouch = nil;
+
             _trackedTouch = touch;
-            _trackedTouchView = touch.view;
-            _trackedTouchStart = [self screenPointOfTouch:touch inWindow:window];
-            [self addPointer:_trackedTouchStart kind:CLYSRPointerTouchStart at:now];
+            [self addPointer:[self screenPointOfTouch:touch] kind:CLYSRPointerTouchStart at:now];
             continue;
         }
 
         if (touch != _trackedTouch)
             continue;
 
-        CGPoint point = [self screenPointOfTouch:touch inWindow:window];
+        CGPoint point = [self screenPointOfTouch:touch];
         if (touch.phase == UITouchPhaseMoved)
         {
             if (now - _lastPointerMove >= kCountlySRPointerIntervalMs)
@@ -1763,19 +1868,108 @@ static NSString* CountlySRToday(void)
         else if (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled)
         {
             [self addPointer:point kind:CLYSRPointerTouchEnd at:now];
-            BOOL isTap = touch.phase == UITouchPhaseEnded && hypot(point.x - _trackedTouchStart.x, point.y - _trackedTouchStart.y) <= kCountlySRTapSlop;
-            UIView* target = _trackedTouchView ?: touch.view;
             _trackedTouch = nil;
-            _trackedTouchView = nil;
-            if (isTap)
-                [self recordTapAt:point onView:target at:now];
         }
     }
+
+    UITouch* hiddenTouch = _hiddenTouch;
+    if (hiddenTouch && [touches containsObject:hiddenTouch])
+    {
+        _recorder.hiddenTouchAt = now;
+        return NO;
+    }
+
+    return _isBufferWanted || [self isStudyCollectingInteractions];
+}
+
+/// Whether a study that collects what the user does is recorded.
+- (BOOL)isStudyCollectingInteractions
+{
+    id collectsInteractions = _studyRecording[@"studyAnswer"][@"ia"];
+    return [collectsInteractions isKindOfClass:NSNumber.class] && [collectsInteractions boolValue];
+}
+
+- (NSString *)tapReceived:(UIView *)element segmentation:(NSDictionary *)segmentation timestamp:(NSTimeInterval)timestamp
+{
+    NSMutableDictionary* told = segmentation.mutableCopy;
+    told[@"type"] = @"click";
+    @try
+    {
+        // while the screen can not be read, the scene read last can show what is hidden since then
+        if ([_currentChunk[@"frames"] count])
+            told[@"txt"] = [_recorder wordsOnView:element at:CGPointMake([segmentation[@"x"] doubleValue], [segmentation[@"y"] doubleValue])];
+    }
+    @catch (NSException* exception)
+    {
+        CLY_LOG_W(@"%s the words on a tapped view could not be read, exception: [%@]", __FUNCTION__, exception.name);
+    }
+
+    [self addClick:told at:timestamp];
+    return told[@"txt"];
+}
+
+- (void)rageClickReceived:(NSMutableDictionary *)segmentation timestamp:(NSTimeInterval)timestamp isRecordedBySDK:(BOOL)isRecordedBySDK
+{
+    BOOL mayBeTold = timestamp * 1000 >= _clicksSince;
+    if (!isRecordedBySDK)
+    {
+        if (mayBeTold)
+            [self addClick:segmentation at:timestamp];
+        return;
+    }
+
+    // the SDK records it at once, when the screen can still turn out to be one the project hides
+    if (!mayBeTold || [_settings[kCountlySRSettingHiddenScreens] count])
+        segmentation[@"txt"] = nil;
+}
+
+/// Keeps a click that only the recorder found with the current chunk, and records it at once while a recording wants it.
+/// One made without the consent for clicks is never recorded, also when a trigger comes after that consent.
+- (void)addClick:(NSDictionary *)segmentation at:(NSTimeInterval)timestamp
+{
+    NSMutableArray<NSMutableDictionary *>* clicks = _currentChunk[@"clicks"];
+    if (!clicks || clicks.count >= kCountlySRMostClicksInChunk || !CountlyConsentManager.sharedInstance.consentForClicks)
+        return;
+
+    NSMutableDictionary* told = segmentation.mutableCopy;
+    told[kCountlySRClickSourceKey] = kCountlySRClickSource;
+    // a rage click is kept at its last tap, and has the time of its first one
+    NSMutableDictionary* click = @{@"segmentation": told, @"ts": @(timestamp), @"keptAt": @(CountlySRNow()), @"owner": [self ownerOfClicks]}.mutableCopy;
+    [clicks addObject:click];
+    if (_triggeredRecordings.count || [self isStudyCollectingInteractions])
+        [self recordClicks:@[click]];
+}
+
+/// Whose clicks are made now: another one's after a change of the device ID without a merge, or of the app key.
+- (NSString *)ownerOfClicks
+{
+    return [NSString stringWithFormat:@"%lu %@", (unsigned long)CountlyCommon.sharedInstance.deviceIDChangeWithoutMergeCount, CountlyConnectionManager.sharedInstance.appKey];
+}
+
+/// Records the clicks that are not recorded yet, when chunks can be sent: with the consents of Session Replay and of clicks, and
+/// only for the user who made them.
+- (void)recordClicks:(NSArray<NSMutableDictionary *> *)clicks
+{
+    [self sendSoon:@[] with:^(NSArray<NSDictionary *>* chunks)
+    {
+        if (!CountlyConsentManager.sharedInstance.consentForSessionReplay || !CountlyConsentManager.sharedInstance.consentForClicks)
+            return;
+
+        for (NSMutableDictionary* click in clicks)
+        {
+            if (click[@"isDone"] || ![click[@"owner"] isEqual:[self ownerOfClicks]])
+                continue;
+
+            click[@"isDone"] = @YES;
+            [Countly.sharedInstance recordReservedEvent:kCountlyReservedEventAction segmentation:click[@"segmentation"] count:1 sum:0 duration:0 ID:CountlyCommon.sharedInstance.randomEventID timestamp:[click[@"ts"] doubleValue]];
+        }
+    }];
 }
 
 /// Where a touch is on the screen, in points.
-- (CGPoint)screenPointOfTouch:(UITouch *)touch inWindow:(UIWindow *)window
+- (CGPoint)screenPointOfTouch:(UITouch *)touch
 {
+    UIWindow* window = touch.window;
     CGPoint inWindow = [touch locationInView:window];
     return CGPointMake(inWindow.x + window.frame.origin.x, inWindow.y + window.frame.origin.y);
 }
@@ -1784,153 +1978,6 @@ static NSString* CountlySRToday(void)
 - (void)addPointer:(CGPoint)point kind:(CLYSRPointerKind)kind at:(long long)timestamp
 {
     [self addOverlayEntry:@[@(timestamp), @(lround(point.x)), @(lround(point.y)), @(kind)] toTrack:@"pointer"];
-}
-
-/// The control a touch on a view means: the nearest control, cell or view the app named.
-- (UIView *)actionTargetOfView:(UIView *)view
-{
-    for (UIView* current = view; current; current = current.superview)
-    {
-        if ([current isKindOfClass:UIControl.class] || [current isKindOfClass:UITableViewCell.class] || [current isKindOfClass:UICollectionViewCell.class] || current.accessibilityIdentifier.length)
-            return current;
-    }
-
-    return view;
-}
-
-/// A short path of class names to a view, up to three levels, that stops at a view with an accessibility identifier.
-- (NSString *)selectorOfView:(UIView *)view
-{
-    NSMutableArray<NSString *>* parts = NSMutableArray.new;
-    UIView* current = view;
-    for (NSUInteger level = 0; level < 3 && current && ![current isKindOfClass:UIWindow.class]; level++)
-    {
-        NSString* name = NSStringFromClass(current.class);
-        if (current.accessibilityIdentifier.length)
-        {
-            [parts insertObject:[NSString stringWithFormat:@"%@#%@", name, current.accessibilityIdentifier] atIndex:0];
-            break;
-        }
-
-        [parts insertObject:name atIndex:0];
-        current = current.superview;
-    }
-
-    NSString* selector = [parts componentsJoinedByString:@" > "];
-    return [CountlySessionReplayRecorder text:selector cutTo:kCountlySRMaxSelectorLength];
-}
-
-/// The visible label of a control, never what a user typed, and nothing where the recording hides text.
-- (NSString *)labelOfView:(UIView *)view
-{
-    // a label read from a view that holds other views, such as its accessibility label, can carry their text
-    CLYSRHides hides = _recorder && [CountlySessionReplayRecorder isViewShown:view] ? _recorder.hidesOfShownTexts : [self hidesOfTexts];
-    if (hides >= CLYSRHidesText || [CountlySessionReplayRecorder isViewMasked:view] || [CountlySessionReplayRecorder holdsHiddenText:view] || [_recorder isViewUnderMarker:view])
-        return nil;
-
-    NSString* label = nil;
-    if ([view isKindOfClass:UIButton.class])
-        label = ((UIButton *)view).currentTitle ?: ((UIButton *)view).configuration.title;
-
-    if (!label.length)
-        label = view.accessibilityLabel;
-
-    if (label.length && hides == CLYSRHidesSensitive)
-        label = [CountlySessionReplaySensitiveTexts textHidingSensitiveIn:label];
-
-    label = [[label componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet].firstObject stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    if (label.length && hides == CLYSRHidesPart)
-        label = [CountlySessionReplaySensitiveTexts partOfText:label fromEnd:_recorder.showsEnd];
-
-    if (!label.length)
-        return nil;
-
-    return [CountlySessionReplayRecorder text:label cutTo:kCountlySRMaxLabelLength];
-}
-
-/// Records a tap as an event while a study that collects interactions is recording, when the clicks consent is given.
-- (void)recordTapAt:(CGPoint)point onView:(UIView *)view at:(long long)timestamp
-{
-    id collectsInteractions = _studyRecording[@"studyAnswer"][@"ia"];
-    if (!_studyRecording || ![collectsInteractions isKindOfClass:NSNumber.class] || ![collectsInteractions boolValue])
-        return;
-
-    if (!CountlyConsentManager.sharedInstance.consentForClicks)
-    {
-        CLY_LOG_V(@"%s the tap is not recorded, the clicks consent is not given", __FUNCTION__);
-        return;
-    }
-
-    UIView* target = [self actionTargetOfView:view];
-    CGSize screen = [CountlySessionReplayRecorder screenSize];
-    NSMutableDictionary* segmentation = @{
-        @"type": @"click",
-        @"x": @(lround(point.x)),
-        @"y": @(lround(point.y)),
-        @"width": @(lround(screen.width)),
-        @"height": @(lround(screen.height)),
-        @"vw": @(lround(screen.width)),
-        @"vh": @(lround(screen.height)),
-        @"sx": @0,
-        @"sy": @0,
-        @"view": [self recordedViewName],
-    }.mutableCopy;
-
-    if (target)
-    {
-        segmentation[@"sel"] = [self selectorOfView:target];
-        segmentation[@"tag"] = NSStringFromClass(target.class);
-        NSString* label = [self labelOfView:target];
-        if (label)
-            segmentation[@"txt"] = label;
-
-        NSInteger nodeID = [_recorder nodeIDForView:target];
-        if (nodeID)
-            segmentation[@"nid"] = @(nodeID);
-    }
-
-    [Countly.sharedInstance recordReservedEvent:kCountlyReservedEventAction segmentation:segmentation];
-
-    // several fast taps on one spot are reported once more, as a sign that nothing seemed to happen
-    NSDictionary* tap = @{@"t": @(timestamp), @"x": @(point.x), @"y": @(point.y)};
-    NSDictionary* first = _recentTaps.firstObject;
-    BOOL continuesBurst = first && timestamp - [_recentTaps.lastObject[@"t"] longLongValue] <= kCountlySRRageWindowMs &&
-        fabs(point.x - [first[@"x"] doubleValue]) <= kCountlySRRageDistance && fabs(point.y - [first[@"y"] doubleValue]) <= kCountlySRRageDistance;
-    if (!continuesBurst)
-    {
-        [_recentTaps removeAllObjects];
-        _rageReported = NO;
-    }
-
-    [_recentTaps addObject:tap];
-    while (_recentTaps.count && timestamp - [_recentTaps.firstObject[@"t"] longLongValue] > kCountlySRRageWindowMs)
-        [_recentTaps removeObjectAtIndex:0];
-
-    if (_recentTaps.count >= kCountlySRRageTapCount && !_rageReported)
-    {
-        _rageReported = YES;
-        NSMutableDictionary* rage = segmentation.mutableCopy;
-        rage[@"type"] = @"rage_click";
-        [Countly.sharedInstance recordReservedEvent:kCountlyReservedEventAction segmentation:rage];
-    }
-}
-
-@end
-
-@implementation UIWindow (CountlySessionReplay)
-
-/// Passes the event on to the window, then shows it to session replay. Swapped with @c sendEvent: the first time recording starts.
-- (void)Countly_sendEvent:(UIEvent *)event
-{
-    [self Countly_sendEvent:event];
-    @try
-    {
-        [CountlySessionReplayInternal.sharedInstance handleTouchEvent:event inWindow:self];
-    }
-    @catch (NSException* exception)
-    {
-        CLY_LOG_W(@"%s a touch could not be read, exception: [%@]", __FUNCTION__, exception.name);
-    }
 }
 
 @end

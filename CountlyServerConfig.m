@@ -20,6 +20,8 @@
     NSSet *_appliedSettingKeys;
     // the developer's disableBackoffMechanism from start, which no behavior setting turns back on
     BOOL _isBackoffDisabledByDeveloper;
+    // a fetch came while the user was undecided about the consent, and goes out with the decision
+    BOOL _isFetchWaiting;
 }
 @property (nonatomic) BOOL trackingEnabled;
 @property (nonatomic) BOOL networkingEnabled;
@@ -34,6 +36,7 @@
 @property (nonatomic) BOOL enterContentZone;
 @property (nonatomic) BOOL consentRequired;
 @property (nonatomic) BOOL locationTracking;
+@property (nonatomic) BOOL hasErasedLocation;
 @property (nonatomic) BOOL refreshContentZone;
 @property (nonatomic) BOOL backoffMechanism;
 
@@ -151,7 +154,6 @@ NSString *const kRGzip = @"gzip";
 NSString *const kRContentTriggers = @"jt";
 
 NSString *const kRSessionReplay = @"rec";
-NSString *const kRSessionReplayRecorders = @"rec_r";
 NSString *const kRSessionReplaySampleRate = @"rec_sr";
 NSString *const kRSessionReplayWindow = @"rec_w";
 NSString *const kRSessionReplayAfter = @"rec_a";
@@ -257,6 +259,7 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
     _writtenValues = nil;
     _appliedSettingKeys = nil;
     _isBackoffDisabledByDeveloper = NO;
+    _isFetchWaiting = NO;
     if (_requestTimer)
     {
         [_requestTimer invalidate];
@@ -308,6 +311,9 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
 
     self.behaviorSettingsStoredAtStart = persistentBehaviorSettings[kRConfig] != nil;
     [self populateServerConfig:persistentBehaviorSettings withConfig:config];
+    // the app can turn Session Replay on after the start, so what is stored for it stays
+    if (self.sessionReplaySettings.count)
+        [persistentBehaviorSettings[kRConfig] addEntriesFromDictionary:self.sessionReplaySettings];
     [CountlyPersistency.sharedInstance storeServerConfig:persistentBehaviorSettings];
 }
 
@@ -680,7 +686,10 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
         kRJourneyTriggerEvents,
         kRJourneyTriggerViews
     ]];
-    [knownKeys addObjectsFromArray:[self sessionReplaySettingTypes].allKeys];
+    [self readSessionReplaySettings:dictionary];
+    // without Session Replay they are dropped like every setting the SDK does not know
+    if (CountlySessionReplayHooksCurrent())
+        [knownKeys addObjectsFromArray:[self sessionReplaySettingTypes].allKeys];
 
     // Remove unknown keys
     for (NSString *key in dictionary.allKeys)
@@ -727,8 +736,6 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
 
     [self updateListingFilters:dictionary logString:logString];
 
-    [self readSessionReplaySettings:dictionary];
-
     [self revertSettingsMissingFrom:dictionary];
 
     // session replay also follows the tracking switch, so it reads the settings once all of them are applied
@@ -760,7 +767,6 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
 {
     return @{
         kRSessionReplay: NSNumber.class,
-        kRSessionReplayRecorders: NSDictionary.class,
         kRSessionReplaySampleRate: NSNumber.class,
         kRSessionReplayWindow: NSNumber.class,
         kRSessionReplayAfter: NSNumber.class,
@@ -792,9 +798,11 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
 }
 
 /// Keeps the session replay settings of the behavior settings, dropping a value of the wrong type or, for a number, out
-/// of its range, so that a wrong value can not keep a whole session in memory.
+/// of its range, so that a wrong value can not keep a whole session in memory. In an app that did not turn Session Replay
+/// on they are only kept, as it can do so later, and a wrong value is not reported.
 - (void)readSessionReplaySettings:(NSMutableDictionary *)dictionary
 {
+    BOOL isInUse = CountlySessionReplayHooksCurrent() != nil;
     NSDictionary<NSString *, NSArray<NSNumber *> *> *ranges = [self sessionReplaySettingRanges];
     NSMutableDictionary *settings = NSMutableDictionary.new;
     [[self sessionReplaySettingTypes] enumerateKeysAndObjectsUsingBlock:^(NSString *key, Class type, BOOL *stop) {
@@ -804,8 +812,12 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
 
         if (![value isKindOfClass:type])
         {
-            CLY_LOG_W(@"%s dropping behavior setting, the value has an unexpected type, key: [%@], receivedType: [%@]", __FUNCTION__, key, [value class]);
-            [CountlyHealthTracker.sharedInstance recordLogCode:@"w121"];
+            if (isInUse)
+            {
+                CLY_LOG_W(@"%s dropping behavior setting, the value has an unexpected type, key: [%@], receivedType: [%@]", __FUNCTION__, key, [value class]);
+                [CountlyHealthTracker.sharedInstance recordLogCode:@"w121"];
+            }
+
             [dictionary removeObjectForKey:key];
             return;
         }
@@ -814,8 +826,12 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
         double number = range ? [value doubleValue] : 0;
         if (range && (isnan(number) || number < range[0].doubleValue || number > range[1].doubleValue))
         {
-            CLY_LOG_W(@"%s dropping behavior setting, the value is out of its range, key: [%@], value: [%@], min: [%@], max: [%@]", __FUNCTION__, key, value, range[0], range[1]);
-            [CountlyHealthTracker.sharedInstance recordLogCode:@"w121"];
+            if (isInUse)
+            {
+                CLY_LOG_W(@"%s dropping behavior setting, the value is out of its range, key: [%@], value: [%@], min: [%@], max: [%@]", __FUNCTION__, key, value, range[0], range[1]);
+                [CountlyHealthTracker.sharedInstance recordLogCode:@"w121"];
+            }
+
             [dictionary removeObjectForKey:key];
             return;
         }
@@ -911,13 +927,22 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
     });
 }
 
+/// Erases the location once when the behavior settings turn location tracking off. What the app chose stays as it is, so it
+/// applies again when the settings allow the location.
 - (void)applyLocationTrackingState
 {
-    if (_locationTracking || CountlyLocationManager.sharedInstance.isLocationInfoDisabled)
+    if (_locationTracking)
+    {
+        self.hasErasedLocation = NO;
+        return;
+    }
+
+    if (self.hasErasedLocation || CountlyLocationManager.sharedInstance.isLocationInfoDisabled)
         return;
 
     CLY_LOG_D(@"%s location tracking is disabled by behavior settings, location info will be cleared", __FUNCTION__);
-    [CountlyLocationManager.sharedInstance disableLocation];
+    self.hasErasedLocation = YES;
+    [CountlyLocationManager.sharedInstance forgetLocation];
     [CountlyConnectionManager.sharedInstance sendLocationInfo];
 }
 
@@ -989,8 +1014,32 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
     NSMutableDictionary* settings = self.sessionReplaySettings.mutableCopy;
     [settings removeObjectForKey:kRSessionReplayStudy];
     self.sessionReplaySettings = settings;
-    if (_startConfig && !CountlyDeviceInfo.sharedInstance.isDeviceIDTemporary)
+    // the next start uses the stored settings until the server answers
+    NSMutableDictionary* stored = [CountlyPersistency.sharedInstance retrieveServerConfig];
+    [self removeSessionReplayStudyFrom:stored];
+    [CountlyPersistency.sharedInstance storeServerConfig:stored];
+    [self fetchServerConfigForSessionReplay];
+}
+
+/// Fetches the behavior settings in an app that turned Session Replay on, for a study of the user who is there now.
+- (void)fetchServerConfigForSessionReplay
+{
+    if (CountlySessionReplayHooksCurrent() && _startConfig && !CountlyDeviceInfo.sharedInstance.isDeviceIDTemporary)
         [self fetchServerConfig:_startConfig];
+}
+
+/// Leaves the study of Session Replay out of behavior settings: the server chose it for the user who asked for them.
+/// @return YES when there was one
+- (BOOL)removeSessionReplayStudyFrom:(NSMutableDictionary *)behaviorSettings
+{
+    NSDictionary* settings = [behaviorSettings[kRConfig] isKindOfClass:NSDictionary.class] ? behaviorSettings[kRConfig] : nil;
+    if (!settings[kRSessionReplayStudy])
+        return NO;
+
+    NSMutableDictionary* others = settings.mutableCopy;
+    [others removeObjectForKey:kRSessionReplayStudy];
+    behaviorSettings[kRConfig] = others;
+    return YES;
 }
 
 - (void)fetchServerConfigIfTimeIsUp
@@ -1013,6 +1062,15 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
     }
 }
 
+- (void)fetchServerConfigIfWaiting
+{
+    if (!_isFetchWaiting)
+        return;
+
+    _isFetchWaiting = NO;
+    [self fetchServerConfig:_startConfig];
+}
+
 - (void)fetchServerConfig:(CountlyConfig *)config
 {
     CLY_LOG_D(@"%s starting a behavior settings fetch, currentVersion: [%ld], updateIntervalHours: [%ld]", __FUNCTION__, (long)_version, (long)_currentServerConfigUpdateInterval);
@@ -1029,6 +1087,13 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
         CLY_LOG_D(@"%s fetch aborted, sdk is in temporary device ID mode", __FUNCTION__);
         [CountlyCommon.sharedInstance decideLogGatheringOffIfUndecided:@"temporary device ID mode, no server response this run"];
         [self behaviorSettingsSettled:NO];
+        return;
+    }
+
+    if (CountlyConsentManager.sharedInstance.isUndecided)
+    {
+        CLY_LOG_D(@"%s fetch waits until the user decides about the consent", __FUNCTION__);
+        _isFetchWaiting = YES;
         return;
     }
 
@@ -1092,11 +1157,14 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
         }
         else if (serverConfigResponse[kRConfig] != nil)
         {
+            BOOL hadStudyOfUserBefore = requestedDeviceIDChangeCount != CountlyCommon.sharedInstance.deviceIDChangeWithoutMergeCount && [self removeSessionReplayStudyFrom:serverConfigResponse];
             NSMutableDictionary *persistentBehaviorSettings = [CountlyPersistency.sharedInstance retrieveServerConfig];
             [self replaceBehaviorSettings:persistentBehaviorSettings withConfig:serverConfigResponse];
             [self populateServerConfig:persistentBehaviorSettings withConfig:config];
             [CountlyPersistency.sharedInstance storeServerConfig:persistentBehaviorSettings];
             CLY_LOG_D(@"[CountlyServerConfig] fetchServerConfig response, fetched behavior settings replaced the stored ones and were persisted, storedKeyCount: [%lu]", (unsigned long)persistentBehaviorSettings.count);
+            if (hadStudyOfUserBefore)
+                [self fetchServerConfigForSessionReplay];
         }
         else
         {
@@ -1120,8 +1188,17 @@ static const NSUInteger kCountlyDefaultZoneTimerInterval = 30;
         else
             CLY_LOG_D(@"%s, the device ID changed without merge while the fetch was in flight, its log gathering directive belongs to the previous user and is ignored", __FUNCTION__);
 
-        if (connectionTestArmed)
+        if (!connectionTestArmed)
+            return;
+
+        dispatch_block_t startBattery = ^{
             [CountlyConnectionTest.sharedInstance startBatteryWithServerConfigLatency:fetchLatencyMs deviceID:requestedDeviceID deviceIDType:requestedDeviceIDType deviceIDMergeCount:requestedDeviceIDMergeCount];
+        };
+        // a consent requirement of the same answer can leave the user undecided, and is applied on the main thread first
+        if (CountlyConsentManager.isTempConsentModeEnabled)
+            CountlyRunOnMainThread(startBattery);
+        else
+            startBattery();
     };
     // Set default values
     NSURLSessionTask *task = [CountlyCommon.sharedInstance immediateDataTaskWithRequest:[self serverConfigRequest] completionHandler:handler];

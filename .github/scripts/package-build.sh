@@ -45,7 +45,8 @@ public func startCountly() {
     config.consents = [CLYConsent.sessionReplay]
     #if os(iOS)
     let replayConfig = CountlySessionReplayConfig()
-    replayConfig.enableTextMasking()
+    replayConfig.enableRecording()
+    replayConfig.setMaskingLevel(.strict)
     CountlySessionReplay.sharedInstance().enable(with: replayConfig)
     #endif
     Countly.sharedInstance().start(with: config)

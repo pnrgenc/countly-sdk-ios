@@ -60,6 +60,7 @@ typedef NS_OPTIONS(NSInteger, CLYSRFlag)
 
 static const NSUInteger kCountlySRMaxNodes = 1500;
 static const NSUInteger kCountlySRMaxText = 300;
+static const NSUInteger kCountlySRMaxWordsLength = 64;
 static const NSUInteger kCountlySRMaxGradientStops = 12;
 static const NSUInteger kCountlySRMaxSiblingsCompared = 200;
 // a field that holds a secret is recorded with this many placeholders whatever its length, so a length never tells
@@ -430,17 +431,6 @@ static NSString* CountlySRShadow(CALayer *layer)
     objc_setAssociatedObject(view, &kCountlySRShownKey, shown ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-+ (BOOL)isViewShown:(UIView *)view
-{
-    for (UIView* current = view; current; current = current.superview)
-    {
-        if (objc_getAssociatedObject(current, &kCountlySRShownKey))
-            return YES;
-    }
-
-    return NO;
-}
-
 + (BOOL)isViewMasked:(UIView *)view
 {
     for (UIView* current = view; current; current = current.superview)
@@ -500,28 +490,6 @@ typedef NS_ENUM(NSInteger, CLYSRPlace)
 {
     NSString* className = NSStringFromClass(window.class);
     return [className hasPrefix:@"UIRemoteKeyboard"] || [className hasPrefix:@"UITextEffects"];
-}
-
-+ (BOOL)holdsHiddenText:(UIView *)view
-{
-    NSMutableArray<UIView *>* pending = view ? [NSMutableArray arrayWithObject:view] : NSMutableArray.new;
-    NSUInteger visited = 0;
-    while (pending.count)
-    {
-        // a view holding too many to look through is taken to hold hidden text
-        if (++visited > kCountlySRMaxNodes)
-            return YES;
-
-        UIView* current = pending.lastObject;
-        [pending removeLastObject];
-        if (objc_getAssociatedObject(current, &kCountlySRMaskedKey) || objc_getAssociatedObject(current, &kCountlySRBlockedKey) ||
-            [current isKindOfClass:UITextField.class] || [current isKindOfClass:UITextView.class])
-            return YES;
-
-        [pending addObjectsFromArray:current.subviews];
-    }
-
-    return NO;
 }
 
 /// The windows of the scenes the user can see.
@@ -1200,18 +1168,6 @@ typedef NS_ENUM(NSInteger, CLYSRPlace)
     NSDictionary* data = @{@"styles": styles, @"frames": packedFrames, @"captureMs": @(lround(self.captureMs))};
     self.captureMs = 0;
     return data;
-}
-
-- (NSInteger)nodeIDForView:(UIView *)view
-{
-    for (UIView* current = view; current; current = current.superview)
-    {
-        NSNumber* nodeID = [_ids objectForKey:current];
-        if (nodeID != nil && _lastScene[nodeID])
-            return nodeID.integerValue;
-    }
-
-    return 0;
 }
 
 /// The node ID of a view or a stand-in object, given once and kept for as long as the object lives.
@@ -2254,16 +2210,6 @@ static CGFloat CountlySRBlurStrength(CGFloat blur, CGSize size)
 {
     for (NSUInteger index = first; index < scene.count; index++)
         [_hiddenNodes addObject:scene[index][kCountlySRNodeID]];
-}
-
-- (BOOL)isViewUnderMarker:(UIView *)view
-{
-    UIWindow* window = view.window;
-    if (!window || (!_maskRects.count && !_blockRects.count))
-        return NO;
-
-    CGRect inWindow = [view convertRect:view.bounds toView:nil];
-    return [self markerEffectOnRect:CGRectOffset(inWindow, window.frame.origin.x, window.frame.origin.y)] != CLYSRMarkerEffectNone;
 }
 
 /// The box a layer's mask leaves visible, in the layer's own coordinates, and how round its corners are. Null when it
@@ -3972,6 +3918,118 @@ static CGFloat CountlySRBlurStrength(CGFloat blur, CGSize size)
         case NSTextAlignmentJustified: return @"justify";
         default: return @"start";
     }
+}
+
+#pragma mark - The words on a tapped view
+
+- (NSString *)wordsOnView:(UIView *)view at:(CGPoint)point
+{
+    NSMutableArray<NSString *>* texts = NSMutableArray.new;
+    if ([CountlySessionReplayRecorder isTappedAsOne:view])
+    {
+        NSMutableSet<NSNumber *>* nodes = NSMutableSet.new;
+        [self addNodesOf:view to:nodes];
+        for (NSNumber* nodeID in _lastOrder)
+        {
+            NSArray* node = _lastScene[nodeID];
+            if ([nodes containsObject:node[kCountlySRNodeParent]])
+                [nodes addObject:nodeID];
+
+            if ([nodes containsObject:nodeID] && node[8] != NSNull.null)
+                [texts addObject:node[8]];
+        }
+    }
+    else
+    {
+        UIView* shown = [self viewShownAt:point in:[self hostingViewOf:view] ?: view];
+        NSArray* node = [self lastNodeOf:shown];
+        // a text that is drawn in a part of its view has a node of its own
+        if (shown)
+            node = [self lastNodeOf:objc_getAssociatedObject(shown, &kCountlySRContentKey)] ?: node;
+
+        if (node && node[8] != NSNull.null)
+            [texts addObject:node[8]];
+    }
+
+    NSCharacterSet* spaces = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString* words = [texts componentsJoinedByString:@" "];
+    words = [words stringByReplacingOccurrencesOfString:@"\\s+" withString:@" " options:NSRegularExpressionSearch range:NSMakeRange(0, words.length)];
+    words = [CountlySessionReplayRecorder text:[words stringByTrimmingCharactersInSet:spaces] cutTo:kCountlySRMaxWordsLength];
+    words = [words stringByTrimmingCharactersInSet:spaces];
+    return [words rangeOfString:@"[^* ]" options:NSRegularExpressionSearch].location == NSNotFound ? nil : words;
+}
+
+/// The SwiftUI screen a view is a part of, or nil. SwiftUI can hand a touch to the view it draws a text into, and the words the
+/// app gives for that text are beside it.
+- (UIView *)hostingViewOf:(UIView *)view
+{
+    for (UIView* current = view; current; current = current.superview)
+    {
+        if ([self isHostingView:current])
+            return current;
+    }
+
+    return nil;
+}
+
+/// Whether a tap on a view is one on all that is in it, as on a button, a row or a card. It is not on a background, also when
+/// that takes taps to close the keyboard: a window, the view of a view controller, one that scrolls, or one that takes up half of
+/// its window.
++ (BOOL)isTappedAsOne:(UIView *)view
+{
+    CGSize size = view.bounds.size, windowSize = view.window.bounds.size;
+    if (view.window && 2 * size.width * size.height >= windowSize.width * windowSize.height)
+        return NO;
+
+    if ([view isKindOfClass:UIWindow.class] || [view isKindOfClass:UIScrollView.class] || [view.nextResponder isKindOfClass:UIViewController.class])
+        return NO;
+
+    // React Native has no controls, only views it marks for accessibility
+    if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UITableViewCell.class] || [view isKindOfClass:UICollectionViewCell.class] || view.isAccessibilityElement)
+        return YES;
+
+    for (UIGestureRecognizer* recognizer in view.gestureRecognizers)
+    {
+        if ([recognizer isKindOfClass:UITapGestureRecognizer.class])
+            return YES;
+    }
+
+    return NO;
+}
+
+/// The node of a view or a stand-in object in the scene read last.
+- (NSArray *)lastNodeOf:(id)object
+{
+    NSNumber* nodeID = object ? [_ids objectForKey:object] : nil;
+    return nodeID != nil ? _lastScene[nodeID] : nil;
+}
+
+/// Adds the node a view has in the scene read last, or those of the views in it when it has none of its own.
+- (void)addNodesOf:(UIView *)view to:(NSMutableSet<NSNumber *> *)nodes
+{
+    NSArray* node = [self lastNodeOf:view];
+    if (node)
+        [nodes addObject:node[kCountlySRNodeID]];
+
+    for (UIView* subview in node ? @[] : view.subviews)
+        [self addNodesOf:subview to:nodes];
+}
+
+/// The topmost view at a place of its window that the scene read last shows, a view or one in it.
+- (UIView *)viewShownAt:(CGPoint)point in:(UIView *)view
+{
+    BOOL isInside = CGRectContainsPoint(view.bounds, [view convertPoint:point fromView:nil]);
+    if (!isInside && view.clipsToBounds)
+        return nil;
+
+    for (UIView* subview in [self viewsAsDrawn:view.subviews].reverseObjectEnumerator)
+    {
+        UIView* shown = [self viewShownAt:point in:subview];
+        if (shown)
+            return shown;
+    }
+
+    return isInside && [self lastNodeOf:view] ? view : nil;
 }
 
 @end

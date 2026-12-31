@@ -25,7 +25,6 @@ typedef NS_ENUM(NSInteger, CountlySessionReplayMarkerMode)
 
 #if (TARGET_OS_IOS)
 /**
- * This is an experimental feature and it can have breaking changes.
  * An invisible view that masks or blocks, in recordings, the part of the screen it covers, or records there a text the
  * app gives. The SwiftUI modifiers @c countlyMask(), @c countlyBlock() and @c countlyText(_:) lay one over their
  * content. A UIKit app can lay one over content that is not a single view; for a single view, @c maskView: and
@@ -44,8 +43,8 @@ typedef NS_ENUM(NSInteger, CountlySessionReplayMarkerMode)
 /// SwiftUI text. Pass only text that may leave the device. Nil by default, which records nothing.
 @property (nonatomic, copy, nullable) NSString *text;
 
-/// Whether the text of a text marker is recorded also where every text is masked. A mask, a block and the screens the SDK
-/// behavior settings name still hide it. NO by default.
+/// Whether the text of a text marker is recorded also where every text is masked. A mask, a block and the screens that
+/// are named to hide more still hide it. NO by default.
 @property (nonatomic) BOOL showsText;
 
 @end

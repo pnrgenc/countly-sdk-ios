@@ -3,10 +3,10 @@
 import PackageDescription
 
 let package = Package(
-    
+
     name: "Countly",
 
-    platforms: 
+    platforms:
     [
         .iOS(.v15),
         .macOS(.v12),
@@ -14,8 +14,8 @@ let package = Package(
         .watchOS(.v9),
         .visionOS(.v1)
     ],
- 
-    products: 
+
+    products:
     [
         .library(
             name: "Countly",
@@ -27,15 +27,15 @@ let package = Package(
             name: "CountlySessionReplaySwiftUI",
             targets: ["CountlySessionReplaySwiftUI"])
     ],
-        
-    targets: 
+
+    targets:
     [
-        .target( 
-            name: "Countly", 
+        .target(
+            name: "Countly",
             dependencies: [],
             path: ".",
 
-            exclude: 
+            exclude:
             [
                 "Info.plist",
                 "Countly.podspec",
@@ -58,7 +58,14 @@ let package = Package(
                 .copy("PrivacyInfo.xcprivacy")
             ],
 
-            linkerSettings: 
+            // the sources in the AI folder and the ones at the top level import each other's internal headers
+            cSettings:
+            [
+                .headerSearchPath("."),
+                .headerSearchPath("AI")
+            ],
+
+            linkerSettings:
             [
                 .linkedFramework("Foundation"),
                 .linkedFramework("UIKit", .when(platforms: [.iOS, .tvOS, .visionOS])),
@@ -69,7 +76,7 @@ let package = Package(
                 .linkedFramework("UserNotifications", .when(platforms: [.iOS, .macOS, .visionOS])),
                 .linkedFramework("CoreLocation"),
                 .linkedFramework("WebKit", .when(platforms: [.iOS, .visionOS])),
-                .linkedFramework("CoreTelephony", .when(platforms: [.iOS])),
+                .linkedFramework("CoreTelephony", .when(platforms: [.iOS]))
             ]),
         .target(
             name: "CountlySessionReplay",
@@ -99,6 +106,6 @@ let package = Package(
         .testTarget(
             name: "CountlyTests",
             dependencies: ["Countly"]
-        ),
+        )
     ]
 )

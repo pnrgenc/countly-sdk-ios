@@ -97,9 +97,40 @@ final class CountlySessionReplayHiddenScreenTests: CountlySessionReplayTestCase 
         let config = try start("Order 12500", on: "AccountOrders", rules: nil)
         wait(0.4)
         XCTAssertTrue(recorded().contains("12500"))
-        applyBehaviorSettings(["rec_st": studyAnswer(collectsInteractions: true), "rec_scr": rules], config: config)
+        let study = studyAnswer(collectsInteractions: true)
+        applyBehaviorSettings(["rec_mask": "inputs", "rec_st": study, "rec_scr": rules], config: config)
         wait(0.4)
         XCTAssertFalse(recorded().contains("12500"))
+    }
+
+    /// The masking levels the open recordings tell the server, each with the seconds before a trigger and when the
+    /// server gave them: the triggered one, then the one of the study.
+    private func toldSettings() -> [String] {
+        let triggered = (replay.value(forKey: "triggeredRecordings") as? [NSDictionary])?.first
+        let study = replay.value(forKey: "studyRecording") as? NSDictionary
+        return [triggered, study].map { recording -> String in
+            let told = recording?["settings"] as? [String: Any]
+            let values = told?["values"] as? [String: Any]
+            return "\(values?["rec_mask"] ?? "") \(values?["rec_w"] ?? "") \(told?["at"] ?? "")"
+        }
+    }
+
+    /// A recording tells the settings it started with, and those that hide more once they do, as what it held until
+    /// then is dropped.
+    func test_aRecording_tellsTheSettingsOfItsStart_andThoseThatHideMore() throws {
+        let config = try start("Order 12500", on: "Home", rules: nil)
+        XCTAssertNotNil(CountlySessionReplay.sharedInstance().sendRecording(withReason: "reason"))
+        XCTAssertEqual(toldSettings(), ["inputs 40 1", "inputs 40 1"])
+
+        let steps = [
+            ("inputs", 20, "inputs 40 1"), ("sensitive", 30, "sensitive 30 2"), ("inputs", 20, "sensitive 30 2")
+        ]
+        for (level, window, told) in steps {
+            let study = studyAnswer(collectsInteractions: true)
+            applyBehaviorSettings(["rec": true, "rec_mask": level, "rec_w": window, "rec_st": study], config: config)
+            wait(0.4)
+            XCTAssertEqual(toldSettings(), [told, told], "the settings are \(level) and \(window)")
+        }
     }
 
     func test_rulesNameScreens_asTheServerAndThePlayerReadThem() throws {

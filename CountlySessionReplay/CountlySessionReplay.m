@@ -21,7 +21,7 @@
 
 - (void)enableWithConfig:(CountlySessionReplayConfig *)config
 {
-    CLY_LOG_I(@"%s session replay is turned on, maskAllText: [%@]", __FUNCTION__, config.getEnableTextMasking ? @"YES" : @"NO");
+    CLY_LOG_I(@"%s session replay is turned on, options: [%@]", __FUNCTION__, config.getOptions);
     [CountlySessionReplayInternal.sharedInstance enableWithConfig:config];
 }
 

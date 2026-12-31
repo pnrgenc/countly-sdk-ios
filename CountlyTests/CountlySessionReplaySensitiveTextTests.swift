@@ -87,11 +87,10 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         return button
     }
 
-    /// What is recorded of a screen, and the label of a tap on its button.
+    /// What is recorded of a screen.
     private struct Recorded {
         let config: CountlyConfig
         let shown: String
-        let label: String?
     }
 
     private func record(_ settings: [String: Any]) throws -> Recorded {
@@ -112,22 +111,18 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         window.layoutIfNeeded()
         let study: [String: Any] = ["rec_st": studyAnswer(collectsInteractions: true)]
         let config = startRecording(settings.merging(study) { own, _ in own })
-        Countly.sharedInstance().giveConsent(forFeature: CLYConsent.viewTracking)
-        Countly.sharedInstance().giveConsent(forFeature: CLYConsent.clicks)
         Countly.sharedInstance().views().startAutoStoppedView("OrderDone")
         let recorder = try XCTUnwrap(replay.value(forKey: "recorder") as? CountlySessionReplayRecorder)
         recorder.windowsOverride = [window]
         replay.perform(NSSelectorFromString("beginChunk"))
-        replay.recordTap(point: CGPoint(x: 30, y: 210), view: call, timestamp: 1)
         let chunk = try XCTUnwrap(replay.value(forKey: "currentChunk") as? [String: Any])
-        return Recorded(config: config, shown: "\(chunk["frames"] ?? "")",
-                        label: actionEvents().last?.segmentation?["txt"] as? String)
+        return Recorded(config: config, shown: "\(chunk["frames"] ?? "")")
     }
 
     func test_control_withoutTheSetting_textsAreRecordedAsTheyAre() throws {
         let screen = try record([:])
         XCTAssertTrue(screen.shown.contains("jane@example.com"))
-        XCTAssertEqual(screen.label, "Call 0532 123 45 67")
+        XCTAssertTrue(screen.shown.contains("Call 0532 123 45 67"))
     }
 
     func test_aScreen_showsOnlyWhatItWas() throws {
@@ -137,14 +132,12 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         XCTAssertTrue(screen.shown.contains("[card]"))
         XCTAssertFalse(screen.shown.contains("1111"), screen.shown)
         XCTAssertFalse(screen.shown.contains("@example"))
-        XCTAssertEqual(screen.label, "Call [phone]")
     }
 
     func test_aRuleOfTheScreen_hidesTheSame() throws {
         let screen = try record(["rec_scr": [["v": "Order*", "m": "sensitive"]]])
         XCTAssertTrue(screen.shown.contains("Order 12500 was sent to [email]"), screen.shown)
         XCTAssertFalse(screen.shown.contains("@example"))
-        XCTAssertEqual(screen.label, "Call [phone]")
     }
 
     func test_aSettingThatArrivesLater_dropsWhatWasReadBefore() throws {
@@ -154,6 +147,34 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         let kept = ["buffer", "waiting", "currentChunk"].map { "\(replay.value(forKey: $0) ?? "")" }.joined()
         XCTAssertFalse(kept.contains("@example"))
         XCTAssertTrue(kept.contains("[email]"))
+    }
+
+    /// Settings that name no masking level hide only what is sensitive.
+    func test_settingsWithoutAMaskingLevel_hideOnlyWhatIsSensitive() throws {
+        let screen = try record([:])
+        applyBehaviorSettings(["rec_st": studyAnswer(collectsInteractions: true)], config: screen.config)
+        let recorder = try XCTUnwrap(replay.value(forKey: "recorder") as? CountlySessionReplayRecorder)
+        let shown = "\(recorder.captureFrame(true, timestamp: 1) ?? [])"
+        XCTAssertTrue(shown.contains("Order 12500 was sent to [email]"), shown)
+        XCTAssertTrue(shown.contains("Call [phone]"), shown)
+        XCTAssertFalse(shown.contains("1111") || shown.contains("@example"), shown)
+    }
+
+    /// At the level that hides every text, that of a view the app shows is not hidden.
+    func test_theStrictLevel_hidesEveryTextButWhatTheAppShows() throws {
+        _ = try record(["rec_mask": "strict"])
+        let recorder = try XCTUnwrap(replay.value(forKey: "recorder") as? CountlySessionReplayRecorder)
+        let read = { "\(recorder.captureFrame(true, timestamp: 1) ?? [])" }
+        let hidden = read()
+        XCTAssertTrue(hidden.contains("***** ***** *** **** **"), hidden)
+        for text in ["Order", "Call", "4111", "you@example"] {
+            XCTAssertFalse(hidden.contains(text), "\(text): \(hidden)")
+        }
+
+        CountlySessionReplay.sharedInstance().showView(try XCTUnwrap(window.subviews.first))
+        let shown = read()
+        XCTAssertTrue(shown.contains("Order 12500 was sent to [email]"), shown)
+        XCTAssertFalse(shown.contains("Call"), shown)
     }
 
     private func label(_ text: String, _ top: CGFloat) -> UILabel {
@@ -191,8 +212,7 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         window.isHidden = false
         window.layoutIfNeeded()
 
-        _ = startRecording(["rec_mask": "strict", "rec_st": studyAnswer(collectsInteractions: true)])
-        Countly.sharedInstance().giveConsent(forFeature: CLYConsent.clicks)
+        startRecording(["rec_mask": "strict"])
         let recorder = try XCTUnwrap(replay.value(forKey: "recorder") as? CountlySessionReplayRecorder)
         recorder.windowsOverride = [window]
         let read = { "\(recorder.captureFrame(true, timestamp: 1) ?? [])" }
@@ -203,8 +223,6 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         for text in ["Secret", "Typed", "Balance", "jane", "Given name"] {
             XCTAssertFalse(shown.contains(text), "\(text): \(shown)")
         }
-        replay.recordTap(point: CGPoint(x: 50, y: 270), view: buy, timestamp: 1)
-        XCTAssertEqual(actionEvents().last?.segmentation?["txt"] as? String, "Buy now")
 
         recorder.hides = .text
         let ruled = read()
@@ -250,7 +268,6 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
 
         let study = studyAnswer(collectsInteractions: true)
         let config = startRecording(["rec_mask": "partial", "rec_st": study])
-        Countly.sharedInstance().giveConsent(forFeature: CLYConsent.clicks)
         let recorder = try XCTUnwrap(replay.value(forKey: "recorder") as? CountlySessionReplayRecorder)
         recorder.windowsOverride = [window]
         let read = { "\(recorder.captureFrame(true, timestamp: 1) ?? [])" }
@@ -262,8 +279,6 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
         for text in ["98765", "jane", "Private", "Typed"] {
             XCTAssertFalse(shown.contains(text), "\(text): \(shown)")
         }
-        replay.recordTap(point: CGPoint(x: 50, y: 320), view: pay, timestamp: 1)
-        XCTAssertEqual(actionEvents().last?.segmentation?["txt"] as? String, "Conti*** ** *******")
 
         applyBehaviorSettings(["rec_mask": "partial", "rec_part": "end", "rec_st": study], config: config)
         let kept = ["buffer", "waiting", "currentChunk"].map { "\(replay.value(forKey: $0) ?? "")" }.joined()
@@ -275,16 +290,12 @@ final class CountlySessionReplaySensitiveTextTests: CountlySessionReplayTestCase
     }
 
     func test_whatTheSettingsAskFor() {
-        let partial = CountlySessionReplayInternal.resolvedSettings(["rec_mask": "partial"], maskAllText: false, now: 0)
+        let partial = CountlySessionReplayInternal.resolvedSettings(["rec_mask": "partial"], options: nil, now: 0)
         XCTAssertEqual(partial[kCountlySRSettingMaskTextPart] as? Bool, true)
         XCTAssertEqual(partial[kCountlySRSettingMaskAllText] as? Bool, false)
-        let settings: [String: Any] = ["rec_mask": "sensitive"]
-        let sensitive = CountlySessionReplayInternal.resolvedSettings(settings, maskAllText: false, now: 0)
+        let sensitive = CountlySessionReplayInternal.resolvedSettings(["rec_mask": "sensitive"], options: nil, now: 0)
         XCTAssertEqual(sensitive[kCountlySRSettingMaskSensitiveText] as? Bool, true)
         XCTAssertEqual(sensitive[kCountlySRSettingMaskAllText] as? Bool, false)
-        let byDeveloper = CountlySessionReplayInternal.resolvedSettings(settings, maskAllText: true, now: 0)
-        XCTAssertEqual(byDeveloper[kCountlySRSettingMaskAllText] as? Bool, true,
-                       "a developer who masks every text keeps it")
         let rules = CountlySessionReplayInternal.hiddenScreens(of: [["v": "Help", "m": "sensitive"]])
         XCTAssertEqual(CountlySessionReplayInternal.rules(rules, hideOnScreenNamed: ["Help"]), .sensitive)
         XCTAssertEqual(CountlySessionReplayInternal.rules(rules, hideOnScreenNamed: []), .sensitive,

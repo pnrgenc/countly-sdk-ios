@@ -10,8 +10,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-extern NSString* const kCountlyReservedEventAction;
-
 extern NSString* const kCountlySRSettingEnabled;
 extern NSString* const kCountlySRSettingSampleRate;
 extern NSString* const kCountlySRSettingWindow;
@@ -30,6 +28,20 @@ extern NSString* const kCountlySRSettingShowsEnd;
 extern NSString* const kCountlySRSettingHiddenScreens;
 extern NSString* const kCountlySRSettingStudy;
 
+#if (TARGET_OS_IOS)
+/// The most screens that can hide more than the others.
+extern const NSUInteger kCountlySRMaxHiddenScreens;
+
+@interface CountlySessionReplayConfig (Options)
+
+/// The options the app set, by the keys and with the values the server has for the same settings.
+- (NSDictionary<NSString *, id> *)getOptions;
+/// What the log says of the values that are not valid.
+- (NSArray<NSString *> *)getWarnings;
+
+@end
+#endif
+
 /// Decides when the screen is recorded and what becomes a recording: the last seconds kept for a trigger, and the
 /// recordings of a Behaviour study the server put this user in. The SDK reaches it through the hooks it registers.
 #if (TARGET_OS_IOS)
@@ -37,8 +49,8 @@ extern NSString* const kCountlySRSettingStudy;
 /// The session replay state of the app, there also before the SDK starts.
 + (instancetype)sharedInstance;
 
-/// Turns Session Replay on with the developer's choices and registers it with the SDK, before or after the SDK starts.
-/// Recording waits for the consent and the behavior settings.
+/// Turns Session Replay on with the options of the app and registers it with the SDK, before or after the SDK starts.
+/// Recording waits for the consent, and for the options or the behavior settings to turn it on.
 - (void)enableWithConfig:(nullable CountlySessionReplayConfig *)config;
 
 /// Lets recording start again after @c stop.
@@ -49,8 +61,10 @@ extern NSString* const kCountlySRSettingStudy;
 /// thread the ID is returned at once and the recording is made on the main thread.
 - (nullable NSString *)sendRecordingWithReason:(nullable NSString *)reason;
 
-/// The settings in use: what the behavior settings carry, over the defaults.
-+ (NSDictionary *)resolvedSettings:(nullable NSDictionary *)behaviorSettings maskAllText:(BOOL)maskAllText now:(long long)now;
+/// The settings in use: what the behavior settings carry, over the options of the app, which have the same keys, over the
+/// defaults. Recording is off until one of them turns it on, and what is sensitive is hidden until one of them hides more or
+/// less.
++ (NSDictionary *)resolvedSettings:(nullable NSDictionary *)behaviorSettings options:(nullable NSDictionary *)options now:(long long)now;
 /// A stable share between 0 and 1 for a device, the same one the other SDKs and the server compute for it.
 + (double)sampleUnitForDeviceID:(NSString *)deviceID;
 /// Whether an event matches a trigger: an event key, or a key with segmentation conditions.
